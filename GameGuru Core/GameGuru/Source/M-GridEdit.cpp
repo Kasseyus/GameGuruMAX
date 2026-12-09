@@ -261,6 +261,131 @@ int thumb_selected_group = -1;
 bool group_editing_on = false;
 bool bCreateNewGroupOnNextDrop = false;
 int iLastEntityOnCursor = 0;
+
+//
+// RANDOM POOL SMART TILE
+// An FPE with one or more 'randompool = member.fpe' lines. When picked from the library,
+// the cursor gets a random member instead, and each placement (SHIFT click or spray)
+// puts the next random member on the cursor. Placed entities are ordinary entities.
+//
+int g_iRandomPoolActiveEntID = 0;
+bool g_bRandomPoolInternalPick = false;
+
+static void randompool_getmembers ( int iPoolEntID, std::vector<std::string>& members )
+{
+	members.clear();
+	if ( iPoolEntID <= 0 || iPoolEntID > g.entidmaster ) return;
+	std::string sList = t.entityprofile[iPoolEntID].randompool_s.Get();
+	size_t start = 0;
+	while ( start < sList.size() )
+	{
+		size_t end = sList.find('|', start);
+		if ( end == std::string::npos ) end = sList.size();
+		if ( end > start ) members.push_back(sList.substr(start, end - start));
+		start = end + 1;
+	}
+}
+
+static bool randompool_ismember ( int iPoolEntID, int iEntID )
+{
+	if ( iEntID <= 0 || iEntID > g.entidmaster ) return false;
+	std::vector<std::string> members;
+	randompool_getmembers ( iPoolEntID, members );
+	for ( size_t i = 0; i < members.size(); i++ )
+		if ( stricmp ( members[i].c_str(), t.entitybank_s[iEntID].Get() ) == 0 ) return true;
+	return false;
+}
+
+static int randompool_pickmember ( int iPoolEntID )
+{
+	std::vector<std::string> members;
+	randompool_getmembers ( iPoolEntID, members );
+	// drop members whose file cannot be found
+	for ( int i = (int)members.size() - 1; i >= 0; i-- )
+	{
+		cstr sCheck = cstr("entitybank\\") + cstr((char*)members[i].c_str());
+		if ( FileExist ( sCheck.Get() ) == 0 ) members.erase(members.begin() + i);
+	}
+	if ( members.size() == 0 ) return 0;
+	std::string sMember = members[rand() % members.size()];
+	int iStoreEntID = t.entid;
+	cstr sStoreAddFile = t.addentityfile_s;
+	t.addentityfile_s = sMember.c_str();
+	entity_adduniqueentity ( false );
+	int iMemberID = t.entid;
+	if ( t.talreadyloaded == 0 ) editor_filllibrary ( );
+	t.entid = iStoreEntID;
+	t.addentityfile_s = sStoreAddFile;
+	if ( iMemberID <= 0 || iMemberID == iPoolEntID ) return 0;
+	if ( Len(t.entityprofile[iMemberID].randompool_s.Get()) > 0 ) return 0; // no pools inside pools
+	return iMemberID;
+}
+
+// called when something is about to be put on the cursor
+static void randompool_resolveconstructselection ( void )
+{
+	if ( g_bRandomPoolInternalPick )
+	{
+		// rebuild the cursor model so it shows the member that will be placed next
+		g_bRandomPoolInternalPick = false;
+		t.refreshgrideditcursor = 1;
+		return;
+	}
+	int iSel = t.inputsys.constructselection;
+	if ( iSel > 0 && iSel <= g.entidmaster && Len(t.entityprofile[iSel].randompool_s.Get()) > 0 )
+	{
+		int iMember = randompool_pickmember ( iSel );
+		if ( iMember > 0 )
+		{
+			g_iRandomPoolActiveEntID = iSel;
+			t.inputsys.constructselection = iMember;
+			t.refreshgrideditcursor = 1;
+			return;
+		}
+	}
+	g_iRandomPoolActiveEntID = 0;
+}
+
+// called after an entity was placed and the cursor stays (SHIFT or spray)
+static void randompool_queuenextpick ( void )
+{
+	if ( g_iRandomPoolActiveEntID <= 0 ) return;
+	if ( randompool_ismember ( g_iRandomPoolActiveEntID, t.gridentity ) == false ) { g_iRandomPoolActiveEntID = 0; return; }
+	int iMember = randompool_pickmember ( g_iRandomPoolActiveEntID );
+	if ( iMember > 0 && iMember != t.gridentity )
+	{
+		t.inputsys.constructselection = iMember;
+		t.inputsys.domodeentity = 1;
+		g_bRandomPoolInternalPick = true;
+	}
+}
+
+// library thumbnail badge: does this FPE file contain a 'randompool' line (cached per file)
+bool randompool_isfpepoolfile ( const char* pFPEFile )
+{
+	static std::map<std::string, bool> cache;
+	std::string sKey = pFPEFile;
+	auto it = cache.find(sKey);
+	if ( it != cache.end() ) return it->second;
+	bool bIsPool = false;
+	char pRealPath[MAX_PATH];
+	strncpy ( pRealPath, pFPEFile, MAX_PATH - 1 ); pRealPath[MAX_PATH - 1] = 0;
+	GG_GetRealPath ( pRealPath, 0 );
+	FILE* fp = fopen ( pRealPath, "r" );
+	if ( fp )
+	{
+		char line[512];
+		while ( fgets ( line, sizeof(line), fp ) )
+		{
+			const char* p = line;
+			while ( *p == ' ' || *p == '\t' ) p++;
+			if ( strnicmp ( p, "randompool", 10 ) == 0 ) { bIsPool = true; break; }
+		}
+		fclose ( fp );
+	}
+	cache[sKey] = bIsPool;
+	return bIsPool;
+}
 float fLastRubberBandX1 = 0.0f;
 float fLastRubberBandX2 = 0.0f;
 float fLastRubberBandY1 = 0.0f;
@@ -18927,6 +19052,9 @@ void editor_constructionselection ( void )
 	OPTICK_EVENT();
 #endif
 
+	// RANDOM POOL: swap a pool smart tile for one of its members
+	if ( t.inputsys.constructselection > 0 ) randompool_resolveconstructselection ( );
+
 	if ( t.inputsys.constructselection>0 )
 	{
 		//  SINGLE ENTITY
@@ -23393,6 +23521,10 @@ void gridedit_mapediting ( void )
 								{
 									t.inputsys.kscancode = 211;
 								}
+
+								// RANDOM POOL: if the cursor stays (SHIFT or spray), put the next random member on it
+								if ( t.inputsys.kscancode != 211 ) randompool_queuenextpick ( );
+
 								t.selstage=1;
 							}
 

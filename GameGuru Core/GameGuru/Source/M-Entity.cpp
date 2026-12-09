@@ -2040,6 +2040,7 @@ void entity_loaddata ( void )
 		t.entityprofile[t.entid].BackBufferRotateY = -1.0f;
 		t.entityprofile[t.entid].iThumbnailAnimset = -1.0f;
 		t.entityprofile[t.entid].keywords_s = "";
+		t.entityprofile[t.entid].randompool_s = "";
 		
 		t.entityprofile[t.entid].effect_s = ""; //bIsDecal , needed reset.
 
@@ -2846,6 +2847,21 @@ void entity_loaddata ( void )
 					cmpStrConst( t_field_s, "isspinetracker" );
 					if (  matched  )  t.entityprofile[t.entid].isspinetracker = t.value1;
 					
+					// RANDOM POOL: each 'randompool = file.fpe' line adds one member to this smart tile
+					// (path relative to this FPE's folder, or relative to entitybank)
+					cmpStrConst( t_field_s, "randompool" );
+					if ( matched && Len(t.value_s.Get()) > 0 )
+					{
+						cstr sMember = t.value_s;
+						cstr sLocalMember = t.entpath_s + sMember;
+						cstr sLocalCheck = cstr("entitybank\\") + sLocalMember;
+						if ( FileExist ( sLocalCheck.Get() ) == 1 ) sMember = sLocalMember;
+						if ( Len(t.entityprofile[t.entid].randompool_s.Get()) > 0 )
+							t.entityprofile[t.entid].randompool_s = t.entityprofile[t.entid].randompool_s + cstr("|") + sMember;
+						else
+							t.entityprofile[t.entid].randompool_s = sMember;
+					}
+
 					cmpStrConst( t_field_s, "noxzrotation" );
 					if (  matched  )  t.entityprofile[t.entid].noXZrotation = t.value1;				
 					cmpStrConst( t_field_s, "canfight" );

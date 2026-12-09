@@ -5923,6 +5923,7 @@ struct entityprofiletype
 	float BackBufferZoom, BackBufferCamLeft, BackBufferCamUp, BackBufferRotateX, BackBufferRotateY;
 	int iThumbnailAnimset;
 	cstr keywords_s;
+	cstr randompool_s; // RANDOM POOL: member FPE files separated by |, empty if not a pool
 	bool bIsDecal;
 	bool bDecalInit;
 	int iDecalRows;
@@ -5954,6 +5955,7 @@ struct entityprofiletype
 		 BackBufferRotateY = -1.0f;
 		 iThumbnailAnimset = -1;
 		 keywords_s = "";
+		 randompool_s = "";
 		 bIsDecal = false;
 		 iDecalRows = 0;
 		 iDecalColumns = 0;

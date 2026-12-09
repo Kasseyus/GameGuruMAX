@@ -14337,7 +14337,27 @@ void process_entity_library(void)
 													}
 												}
 
-												if (ImGui::ImgBtn(textureId, ImVec2(media_icon_size, media_icon_size), drawCol_back, drawCol_normal, drawCol_hover, drawCol_Down, -1, 0, 0, 0, true))
+												bool bLibItemClicked = ImGui::ImgBtn(textureId, ImVec2(media_icon_size, media_icon_size), drawCol_back, drawCol_normal, drawCol_hover, drawCol_Down, -1, 0, 0, 0, true);
+
+												// RANDOM POOL: infinity badge on smart tile thumbnails
+												{
+													extern bool randompool_isfpepoolfile(const char* pFPEFile);
+													std::string sBadgeFpe = path_for_filename.c_str();
+													sBadgeFpe = sBadgeFpe + "\\" + myfiles->m_sName.Get();
+													if (randompool_isfpepoolfile(sBadgeFpe.c_str()))
+													{
+														ImDrawList* dl = ImGui::GetWindowDrawList();
+														ImVec2 vMax = ImGui::GetItemRectMax();
+														ImVec2 vMin = ImGui::GetItemRectMin();
+														float r = media_icon_size * 0.07f; if (r < 4.0f) r = 4.0f;
+														ImVec2 c = ImVec2(vMax.x - fFramePadding - r * 2.6f, vMin.y + 2.0f + r * 1.8f);
+														dl->AddRectFilled(ImVec2(c.x - r * 2.4f, c.y - r * 1.5f), ImVec2(c.x + r * 2.4f, c.y + r * 1.5f), IM_COL32(0, 0, 0, 170), r);
+														dl->AddCircle(ImVec2(c.x - r, c.y), r, IM_COL32(255, 255, 255, 255), 16, 2.0f);
+														dl->AddCircle(ImVec2(c.x + r, c.y), r, IM_COL32(255, 255, 255, 255), 16, 2.0f);
+													}
+												}
+
+												if (bLibItemClicked)
 												{
 
 													if (bTutorialCheckAction) TutorialNextAction(); //Clicked get next tutorial action.
