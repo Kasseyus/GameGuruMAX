@@ -2041,6 +2041,17 @@ void entity_loaddata ( void )
 		t.entityprofile[t.entid].iThumbnailAnimset = -1.0f;
 		t.entityprofile[t.entid].keywords_s = "";
 		t.entityprofile[t.entid].randompool_s = "";
+		t.entityprofile[t.entid].tilefloor_s = "";
+		t.entityprofile[t.entid].tilewallinner_s = "";
+		t.entityprofile[t.entid].tilewallouter_s = "";
+		t.entityprofile[t.entid].tilefoundation_s = "";
+		t.entityprofile[t.entid].tilecornerinner_s = "";
+		t.entityprofile[t.entid].tilecornerouter_s = "";
+		t.entityprofile[t.entid].tilebendinner_s = "";
+		t.entityprofile[t.entid].tilebendouter_s = "";
+		t.entityprofile[t.entid].tilesize = 100.0f;
+		t.entityprofile[t.entid].tilerotate = 0.0f;
+		t.entityprofile[t.entid].tilecornerreplaces = 0;
 		
 		t.entityprofile[t.entid].effect_s = ""; //bIsDecal , needed reset.
 
@@ -2861,6 +2872,36 @@ void entity_loaddata ( void )
 						else
 							t.entityprofile[t.entid].randompool_s = sMember;
 					}
+
+					// TILE STITCHER: 'tilefloor = piece.fpe' turns this FPE into a tile kit. Each piece list
+					// (tilefloor, tilewallinner/outer, tilefoundation, tilecornerinner/outer, tilebendinner/outer) can have several lines, one is picked
+					// at random per cell. Paths are relative to this FPE's folder, or to entitybank.
+					{
+						cstr* pTileList = NULL;
+						cmpStrConst( t_field_s, "tilefloor" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilefloor_s;
+						cmpStrConst( t_field_s, "tilewallinner" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilewallinner_s;
+						cmpStrConst( t_field_s, "tilewallouter" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilewallouter_s;
+						cmpStrConst( t_field_s, "tilefoundation" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilefoundation_s;
+						cmpStrConst( t_field_s, "tilecornerinner" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilecornerinner_s;
+						cmpStrConst( t_field_s, "tilecornerouter" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilecornerouter_s;
+						cmpStrConst( t_field_s, "tilebendinner" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilebendinner_s;
+						cmpStrConst( t_field_s, "tilebendouter" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilebendouter_s;
+						if ( pTileList && Len(t.value_s.Get()) > 0 )
+						{
+							cstr sPiece = t.value_s;
+							cstr sLocalPiece = t.entpath_s + sPiece;
+							cstr sLocalCheck = cstr("entitybank\\") + sLocalPiece;
+							if ( FileExist ( sLocalCheck.Get() ) == 1 ) sPiece = sLocalPiece;
+							if ( Len(pTileList->Get()) > 0 ) *pTileList = *pTileList + cstr("|") + sPiece;
+							else *pTileList = sPiece;
+						}
+					}
+					cmpStrConst( t_field_s, "tilesize" );
+					if ( matched && t.value1_f > 0.0f ) t.entityprofile[t.entid].tilesize = t.value1_f;
+					cmpStrConst( t_field_s, "tilerotate" );
+					if ( matched ) t.entityprofile[t.entid].tilerotate = t.value1_f;
+					cmpStrConst( t_field_s, "tilecornerreplaces" );
+					if ( matched ) t.entityprofile[t.entid].tilecornerreplaces = t.value1;
 
 					cmpStrConst( t_field_s, "noxzrotation" );
 					if (  matched  )  t.entityprofile[t.entid].noXZrotation = t.value1;				

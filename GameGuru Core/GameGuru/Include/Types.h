@@ -5924,6 +5924,17 @@ struct entityprofiletype
 	int iThumbnailAnimset;
 	cstr keywords_s;
 	cstr randompool_s; // RANDOM POOL: member FPE files separated by |, empty if not a pool
+	cstr tilefloor_s; // TILE STITCHER: floor piece FPEs separated by |, empty if not a tile kit
+	cstr tilewallinner_s; // TILE STITCHER: inside wall FPEs, on every open side of a cell
+	cstr tilewallouter_s; // TILE STITCHER: outside wall FPEs, on every open side of a cell
+	cstr tilefoundation_s; // TILE STITCHER: foundation FPEs, on every open side of a cell
+	cstr tilecornerinner_s; // TILE STITCHER: inside corner FPEs, at the corners of the painted shape (convex)
+	cstr tilecornerouter_s; // TILE STITCHER: outside corner FPEs, at the corners of the painted shape (convex)
+	cstr tilebendinner_s; // TILE STITCHER: inside corner FPEs, at the bends of L shapes (concave)
+	cstr tilebendouter_s; // TILE STITCHER: outside corner FPEs, at the bends of L shapes (concave)
+	float tilesize; // TILE STITCHER: width of one grid cell
+	float tilerotate; // TILE STITCHER: extra yaw (degrees) for every piece
+	int tilecornerreplaces; // TILE STITCHER: 1 = outer corners are L pieces that replace both walls
 	bool bIsDecal;
 	bool bDecalInit;
 	int iDecalRows;
@@ -5956,6 +5967,17 @@ struct entityprofiletype
 		 iThumbnailAnimset = -1;
 		 keywords_s = "";
 		 randompool_s = "";
+		 tilefloor_s = "";
+		 tilewallinner_s = "";
+		 tilewallouter_s = "";
+		 tilefoundation_s = "";
+		 tilecornerinner_s = "";
+		 tilecornerouter_s = "";
+		 tilebendinner_s = "";
+		 tilebendouter_s = "";
+		 tilesize = 100.0f;
+		 tilerotate = 0.0f;
+		 tilecornerreplaces = 0;
 		 bIsDecal = false;
 		 iDecalRows = 0;
 		 iDecalColumns = 0;

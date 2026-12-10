@@ -386,6 +386,598 @@ bool randompool_isfpepoolfile ( const char* pFPEFile )
 	cache[sKey] = bIsPool;
 	return bIsPool;
 }
+
+//
+// TILE STITCHER
+// An FPE with 'tilefloor = piece.fpe' lines is a modular tile kit. When picked from the library, the
+// first floor piece goes on the cursor, snapped to a grid of 'tilesize' cells. Click or drag on the
+// terrain to paint cells (Ctrl = erase), or drag out a rectangle. Each painted cell gets a floor, and
+// every side whose neighbour is empty gets an inner wall (inside skin), an outer wall (outside skin) and
+// a foundation. Each corner of the painted shape (convex) gets an inner and an outer corner, each bend of
+// an L shape (concave) an inner and an outer bend. Every piece list can have several lines (and a line
+// may be a random pool FPE): one variant is picked per cell from its grid position. Empty lists are skipped.
+// Kit convention: every piece has its pivot at the centre of its cell, at floor level. Walls are made
+// for the north (+Z) side of the cell, corners and bends for its north-east (+X +Z) corner. The tool turns
+// them by 0/90/180/270 degrees. Kit lines: tilefloor, tilewallinner, tilewallouter, tilefoundation,
+// tilecornerinner, tilecornerouter, tilebendinner, tilebendouter, tilesize, tilerotate (extra yaw),
+// tilecornerreplaces (1 = corners are L pieces that replace both walls of their skin).
+// The pieces are ordinary entities, so save, load and export are unchanged.
+// Enter = finish (one undo step), Esc = cancel.
+//
+#include <set>
+struct tileplacedtype
+{
+	int e = 0;
+	int entid = 0;
+};
+struct tilestitchtype
+{
+	bool bActive = false;
+	bool bCursorSeen = false;
+	bool bAwaitMouseRelease = false;
+	int iKitEntID = 0;
+	int iCursorEntID = 0; // the piece on the cursor (first floor)
+	float fTileSize = 100.0f;
+	int iRotate = 0; // extra yaw in 90 degree steps
+	float fRotateExtra = 0.0f; // kit 'tilerotate' minus the 90 degree steps
+	bool bCornerReplaces = false;
+	bool bHasFloorHeight = false;
+	float fFloorY = 0.0f;
+	float fHeightOffset = 0.0f;
+	int iMode = 1; // 1 = brush, 2 = rectangle
+	bool bEraseMode = false;
+	bool bStroke = false;
+	bool bStrokeErase = false;
+	int iStrokeStartX = 0, iStrokeStartZ = 0, iStrokeLastX = 0, iStrokeLastZ = 0;
+	std::set<long long> strokesnapshot;
+	bool bHoverValid = false;
+	int iHoverX = 0, iHoverZ = 0;
+	unsigned int uSeed = 1;
+	int iPanelDrawnFrame = -10;
+	std::vector<int> floors, wallsinner, wallsouter, foundations, cornersinner, cornersouter, bendsinner, bendsouter;
+	std::set<long long> cells;
+	std::map<long long, std::vector<tileplacedtype>> placed;
+};
+tilestitchtype g_TileStitch;
+
+static long long tilestitch_key ( int x, int z ) { return ( (long long)x << 32 ) | (long long)(unsigned int)z; }
+static int tilestitch_keyx ( long long k ) { return (int)( k >> 32 ); }
+static int tilestitch_keyz ( long long k ) { return (int)(unsigned int)( k & 0xFFFFFFFF ); }
+static bool tilestitch_has ( int x, int z ) { return g_TileStitch.cells.count ( tilestitch_key ( x, z ) ) > 0; }
+
+bool tilestitch_isdrawing ( void )
+{
+	return g_TileStitch.bActive && g_TileStitch.bCursorSeen && t.gridentity == g_TileStitch.iCursorEntID;
+}
+
+static int tilestitch_loadentity ( const char* pFile )
+{
+	cstr sCheck = cstr("entitybank\\") + cstr((char*)pFile);
+	if ( FileExist ( sCheck.Get() ) == 0 ) return 0;
+	int iStoreEntID = t.entid;
+	cstr sStoreAddFile = t.addentityfile_s;
+	t.addentityfile_s = pFile;
+	entity_adduniqueentity ( false );
+	int iNewID = t.entid;
+	if ( t.talreadyloaded == 0 ) editor_filllibrary ( );
+	t.entid = iStoreEntID;
+	t.addentityfile_s = sStoreAddFile;
+	if ( iNewID > 0 && Len(t.entityprofile[iNewID].tilefloor_s.Get()) > 0 ) return 0; // no kits inside kits
+	return iNewID;
+}
+
+// load every 'a.fpe|b.fpe' entry of a list, a random pool FPE adds all its members
+static void tilestitch_loadlist ( const char* pList, std::vector<int>& out )
+{
+	out.clear();
+	std::string sList = pList;
+	size_t start = 0;
+	while ( start < sList.size() )
+	{
+		size_t end = sList.find('|', start);
+		if ( end == std::string::npos ) end = sList.size();
+		if ( end > start )
+		{
+			int iEntID = tilestitch_loadentity ( sList.substr(start, end - start).c_str() );
+			if ( iEntID > 0 )
+			{
+				if ( Len(t.entityprofile[iEntID].randompool_s.Get()) > 0 )
+				{
+					std::vector<std::string> members;
+					randompool_getmembers ( iEntID, members );
+					for ( size_t m = 0; m < members.size(); m++ )
+					{
+						int iMember = tilestitch_loadentity ( members[m].c_str() );
+						if ( iMember > 0 && Len(t.entityprofile[iMember].randompool_s.Get()) == 0 ) out.push_back ( iMember );
+					}
+				}
+				else
+				{
+					out.push_back ( iEntID );
+				}
+			}
+		}
+		start = end + 1;
+	}
+}
+
+static unsigned int tilestitch_hash ( unsigned int a, unsigned int b, unsigned int c )
+{
+	unsigned int h = a * 0x9E3779B1u;
+	h ^= b + 0x7F4A7C15u + (h << 6) + (h >> 2);
+	h ^= c * 0x85EBCA6Bu + (h << 6) + (h >> 2);
+	h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+	return h;
+}
+
+// the variant for this cell and slot (stable while the seed stays the same)
+static int tilestitch_pick ( const std::vector<int>& list, int x, int z, unsigned int uSlot )
+{
+	if ( list.empty() ) return 0;
+	unsigned int h = tilestitch_hash ( (unsigned int)x, (unsigned int)z, g_TileStitch.uSeed * 31u + uSlot );
+	return list[h % list.size()];
+}
+
+static float tilestitch_floory ( void )
+{
+	return g_TileStitch.fFloorY + g_TileStitch.fHeightOffset;
+}
+
+// cursor entity settings are changed while pieces are added, keep and restore them
+struct tilestitchcursorstore
+{
+	int iGridEntity, iEntID, iE;
+	entityeleproftype eleprof;
+	float sx, sy, sz, px, py, pz, rx, ry, rz, qx, qy, qz, qw;
+	int iQuatMode, iPrefer, iOverwrite;
+};
+static void tilestitch_storecursor ( tilestitchcursorstore& s )
+{
+	s.iGridEntity = t.gridentity; s.iEntID = t.entid; s.iE = t.e;
+	s.eleprof = t.grideleprof;
+	s.sx = t.gridentityscalex_f; s.sy = t.gridentityscaley_f; s.sz = t.gridentityscalez_f;
+	s.px = t.gridentityposx_f; s.py = t.gridentityposy_f; s.pz = t.gridentityposz_f;
+	s.rx = t.gridentityrotatex_f; s.ry = t.gridentityrotatey_f; s.rz = t.gridentityrotatez_f;
+	s.iQuatMode = t.gridentityrotatequatmode;
+	s.qx = t.gridentityrotatequatx_f; s.qy = t.gridentityrotatequaty_f; s.qz = t.gridentityrotatequatz_f; s.qw = t.gridentityrotatequatw_f;
+	s.iPrefer = t.gridentitypreferelementindex;
+	s.iOverwrite = t.gridentityoverwritemode;
+}
+static void tilestitch_restorecursor ( const tilestitchcursorstore& s )
+{
+	t.gridentity = s.iGridEntity; t.entid = s.iEntID;
+	t.grideleprof = s.eleprof;
+	t.gridentityscalex_f = s.sx; t.gridentityscaley_f = s.sy; t.gridentityscalez_f = s.sz;
+	t.gridentityposx_f = s.px; t.gridentityposy_f = s.py; t.gridentityposz_f = s.pz;
+	t.gridentityrotatex_f = s.rx; t.gridentityrotatey_f = s.ry; t.gridentityrotatez_f = s.rz;
+	t.gridentityrotatequatmode = s.iQuatMode;
+	t.gridentityrotatequatx_f = s.qx; t.gridentityrotatequaty_f = s.qy; t.gridentityrotatequatz_f = s.qz; t.gridentityrotatequatw_f = s.qw;
+	t.gridentitypreferelementindex = s.iPrefer;
+	t.gridentityoverwritemode = s.iOverwrite;
+	t.e = s.iE;
+	extern bool bUpdateObjectList;
+	bUpdateObjectList = true;
+}
+
+// add one piece to the map with its pivot at x,y,z turned by fYaw degrees
+static void tilestitch_addpiece ( std::vector<tileplacedtype>& out, int iEntID, float x, float y, float z, float fYaw )
+{
+	if ( iEntID <= 0 ) return;
+	if ( t.gridentity != iEntID )
+	{
+		t.gridentity = iEntID;
+		t.entid = iEntID;
+		entity_fillgrideleproffromprofile ( );
+		t.grideleprof.bUseFPESettings = true;
+		t.grideleprof.isProjectGlobal = false;
+	}
+	float fScale = t.entityprofile[iEntID].scale;
+	t.gridentityscalex_f = fScale;
+	t.gridentityscaley_f = fScale;
+	t.gridentityscalez_f = fScale;
+	fYaw += g_TileStitch.iRotate * 90.0f + g_TileStitch.fRotateExtra;
+	while ( fYaw >= 360.0f ) fYaw -= 360.0f;
+	while ( fYaw < 0.0f ) fYaw += 360.0f;
+	t.gridentityposx_f = x; t.gridentityposy_f = y; t.gridentityposz_f = z;
+	t.gridentityrotatex_f = 0.0f; t.gridentityrotatey_f = fYaw; t.gridentityrotatez_f = 0.0f;
+	t.gridentityrotatequatmode = 0;
+	t.gridentityrotatequatx_f = 0; t.gridentityrotatequaty_f = 0; t.gridentityrotatequatz_f = 0; t.gridentityrotatequatw_f = 1;
+	t.gridentitypreferelementindex = 0;
+	t.gridentityoverwritemode = 0;
+	extern bool bNextObjectMustBeClone;
+	bNextObjectMustBeClone = false;
+	entity_addentitytomap ( );
+	if ( t.e > 0 )
+	{
+		tileplacedtype placed;
+		placed.e = t.e;
+		placed.entid = iEntID;
+		out.push_back ( placed );
+	}
+}
+
+static void tilestitch_clearcell ( long long key )
+{
+	auto it = g_TileStitch.placed.find ( key );
+	if ( it == g_TileStitch.placed.end() ) return;
+	bool bStoreMoved = g_UndoSysObjectIsBeingMoved;
+	g_UndoSysObjectIsBeingMoved = false;
+	int iStoreSelect = t.tentitytoselect;
+	for ( size_t i = 0; i < it->second.size(); i++ )
+	{
+		int e = it->second[i].e;
+		if ( e > 0 && e <= g.entityelementlist && t.entityelement[e].bankindex == it->second[i].entid )
+		{
+			DeleteEntityFromLists ( e );
+			t.tentitytoselect = e;
+			entity_deleteentityfrommap ( );
+		}
+	}
+	t.tentitytoselect = iStoreSelect;
+	g_UndoSysObjectIsBeingMoved = bStoreMoved;
+	g_TileStitch.placed.erase ( it );
+}
+
+// sides: 0 = north (+Z), 1 = east (+X), 2 = south (-Z), 3 = west (-X), turned 90 degrees each
+// corner v sits between side v and side v+1: 0 = NE, 1 = SE, 2 = SW, 3 = NW
+static const int g_iTileSideDX[4] = { 0, 1, 0, -1 };
+static const int g_iTileSideDZ[4] = { 1, 0, -1, 0 };
+
+// (re)place the pieces of one cell from its neighbours (cursor settings must be stored by the caller)
+static void tilestitch_buildcell ( int x, int z )
+{
+	long long key = tilestitch_key ( x, z );
+	tilestitch_clearcell ( key );
+	if ( tilestitch_has ( x, z ) == false ) return;
+	std::vector<tileplacedtype>& out = g_TileStitch.placed[key];
+	float fSize = g_TileStitch.fTileSize;
+	float cx = ( x + 0.5f ) * fSize;
+	float cz = ( z + 0.5f ) * fSize;
+	float cy = tilestitch_floory ( );
+	tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.floors, x, z, 1 ), cx, cy, cz, 0.0f );
+	bool bOpen[4];
+	for ( int s = 0; s < 4; s++ ) bOpen[s] = tilestitch_has ( x + g_iTileSideDX[s], z + g_iTileSideDZ[s] ) == false;
+	bool bOuter[4], bInner[4];
+	for ( int v = 0; v < 4; v++ )
+	{
+		int s2 = ( v + 1 ) % 4;
+		bOuter[v] = bOpen[v] && bOpen[s2];
+		bool bDiag = tilestitch_has ( x + g_iTileSideDX[v] + g_iTileSideDX[s2], z + g_iTileSideDZ[v] + g_iTileSideDZ[s2] );
+		bInner[v] = !bOpen[v] && !bOpen[s2] && !bDiag;
+	}
+	// Inner pieces are the inside skin, Outer pieces the outside skin; both share the cell-centre pivot
+	bool bReplaceInner = g_TileStitch.bCornerReplaces && g_TileStitch.cornersinner.size() > 0;
+	bool bReplaceOuter = g_TileStitch.bCornerReplaces && g_TileStitch.cornersouter.size() > 0;
+	for ( int s = 0; s < 4; s++ )
+	{
+		if ( bOpen[s] == false ) continue;
+		bool bAtCorner = bOuter[s] || bOuter[(s + 3) % 4]; // an L corner holds this wall
+		float fYaw = s * 90.0f;
+		if ( !( bReplaceInner && bAtCorner ) ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsinner, x, z, 10 + s ), cx, cy, cz, fYaw );
+		if ( !( bReplaceOuter && bAtCorner ) ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsouter, x, z, 20 + s ), cx, cy, cz, fYaw );
+		tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.foundations, x, z, 30 + s ), cx, cy, cz, fYaw );
+	}
+	for ( int v = 0; v < 4; v++ )
+	{
+		float fYaw = v * 90.0f;
+		if ( bOuter[v] )
+		{
+			tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.cornersinner, x, z, 40 + v ), cx, cy, cz, fYaw );
+			tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.cornersouter, x, z, 50 + v ), cx, cy, cz, fYaw );
+		}
+		if ( bInner[v] )
+		{
+			tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.bendsinner, x, z, 60 + v ), cx, cy, cz, fYaw );
+			tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.bendsouter, x, z, 70 + v ), cx, cy, cz, fYaw );
+		}
+	}
+	if ( out.empty() ) g_TileStitch.placed.erase ( key );
+}
+
+static void tilestitch_builddirty ( const std::set<long long>& dirty )
+{
+	if ( dirty.empty() ) return;
+	tilestitchcursorstore store;
+	tilestitch_storecursor ( store );
+	for ( auto it = dirty.begin(); it != dirty.end(); ++it )
+		tilestitch_buildcell ( tilestitch_keyx ( *it ), tilestitch_keyz ( *it ) );
+	tilestitch_restorecursor ( store );
+}
+
+static void tilestitch_rebuildall ( void )
+{
+	std::set<long long> dirty = g_TileStitch.cells;
+	for ( auto it = g_TileStitch.placed.begin(); it != g_TileStitch.placed.end(); ++it ) dirty.insert ( it->first );
+	tilestitch_builddirty ( dirty );
+}
+
+// paint or erase one cell, marking it and its 8 neighbours for rebuilding
+static void tilestitch_setcell ( int x, int z, bool bFill, std::set<long long>& dirty )
+{
+	long long key = tilestitch_key ( x, z );
+	bool bHas = g_TileStitch.cells.count ( key ) > 0;
+	if ( bHas == bFill ) return;
+	if ( bFill )
+	{
+		if ( g_TileStitch.bHasFloorHeight == false )
+		{
+			float fSize = g_TileStitch.fTileSize;
+			g_TileStitch.fFloorY = BT_GetGroundHeight ( t.terrain.TerrainID, ( x + 0.5f ) * fSize, ( z + 0.5f ) * fSize );
+			g_TileStitch.bHasFloorHeight = true;
+		}
+		g_TileStitch.cells.insert ( key );
+	}
+	else
+	{
+		g_TileStitch.cells.erase ( key );
+	}
+	for ( int dz = -1; dz <= 1; dz++ )
+		for ( int dx = -1; dx <= 1; dx++ )
+			dirty.insert ( tilestitch_key ( x + dx, z + dz ) );
+}
+
+// the stroke reached a new cell: brush paints it, rectangle redraws the box from the start cell
+static int tilestitch_imin ( int a, int b ) { return a < b ? a : b; }
+static int tilestitch_imax ( int a, int b ) { return a > b ? a : b; }
+
+static void tilestitch_applystroke ( int x, int z )
+{
+	std::set<long long> dirty;
+	bool bFill = !g_TileStitch.bStrokeErase;
+	if ( g_TileStitch.iMode == 2 )
+	{
+		int sx = g_TileStitch.iStrokeStartX, sz = g_TileStitch.iStrokeStartZ;
+		int ox0 = tilestitch_imin ( sx, g_TileStitch.iStrokeLastX ), ox1 = tilestitch_imax ( sx, g_TileStitch.iStrokeLastX );
+		int oz0 = tilestitch_imin ( sz, g_TileStitch.iStrokeLastZ ), oz1 = tilestitch_imax ( sz, g_TileStitch.iStrokeLastZ );
+		int nx0 = tilestitch_imin ( sx, x ), nx1 = tilestitch_imax ( sx, x );
+		int nz0 = tilestitch_imin ( sz, z ), nz1 = tilestitch_imax ( sz, z );
+		int ax0 = tilestitch_imin ( ox0, nx0 ), ax1 = tilestitch_imax ( ox1, nx1 ), az0 = tilestitch_imin ( oz0, nz0 ), az1 = tilestitch_imax ( oz1, nz1 );
+		for ( int cz = az0; cz <= az1; cz++ )
+		{
+			for ( int cx = ax0; cx <= ax1; cx++ )
+			{
+				bool bInNew = cx >= nx0 && cx <= nx1 && cz >= nz0 && cz <= nz1;
+				bool bWant = bInNew ? bFill : g_TileStitch.strokesnapshot.count ( tilestitch_key ( cx, cz ) ) > 0;
+				tilestitch_setcell ( cx, cz, bWant, dirty );
+			}
+		}
+	}
+	else
+	{
+		tilestitch_setcell ( x, z, bFill, dirty );
+	}
+	g_TileStitch.iStrokeLastX = x;
+	g_TileStitch.iStrokeLastZ = z;
+	tilestitch_builddirty ( dirty );
+}
+
+// cell under the mouse: the terrain hit, moved along the view ray to the floor height once it is known
+static bool tilestitch_pickcell ( int* pX, int* pZ )
+{
+	float px, py, pz;
+	if ( WickedCall_GetPick ( &px, &py, &pz, NULL, NULL, NULL, NULL, GGRENDERLAYERS_TERRAIN ) == false ) return false;
+	if ( g_TileStitch.bHasFloorHeight )
+	{
+		float camx = CameraPositionX(), camy = CameraPositionY(), camz = CameraPositionZ();
+		float fFloor = tilestitch_floory ( );
+		float fDY = py - camy;
+		if ( fabs ( fDY ) > 0.001f )
+		{
+			float f = ( fFloor - camy ) / fDY;
+			if ( f > 0.0f && f < 100.0f )
+			{
+				px = camx + ( px - camx ) * f;
+				pz = camz + ( pz - camz ) * f;
+			}
+		}
+	}
+	float fSize = g_TileStitch.fTileSize;
+	*pX = (int)floor ( px / fSize );
+	*pZ = (int)floor ( pz / fSize );
+	return true;
+}
+
+// cursor shows the floor piece on the cell under the mouse
+bool tilestitch_cursorpos ( float* pX, float* pY, float* pZ, float* pYaw )
+{
+	if ( tilestitch_isdrawing() == false || g_TileStitch.bHoverValid == false ) return false;
+	float fSize = g_TileStitch.fTileSize;
+	*pX = ( g_TileStitch.iHoverX + 0.5f ) * fSize;
+	*pZ = ( g_TileStitch.iHoverZ + 0.5f ) * fSize;
+	if ( g_TileStitch.bHasFloorHeight ) *pY = tilestitch_floory ( );
+	else *pY = BT_GetGroundHeight ( t.terrain.TerrainID, *pX, *pZ ) + g_TileStitch.fHeightOffset;
+	*pYaw = g_TileStitch.iRotate * 90.0f + g_TileStitch.fRotateExtra;
+	return true;
+}
+
+static int tilestitch_piececount ( void )
+{
+	int n = 0;
+	for ( auto it = g_TileStitch.placed.begin(); it != g_TileStitch.placed.end(); ++it ) n += (int)it->second.size();
+	return n;
+}
+
+static void tilestitch_resetlayout ( void )
+{
+	g_TileStitch.cells.clear();
+	g_TileStitch.placed.clear();
+	g_TileStitch.bHasFloorHeight = false;
+	g_TileStitch.bStroke = false;
+	g_TileStitch.strokesnapshot.clear();
+}
+
+// keep the pieces as normal entities (one undo step removes the whole layout)
+static void tilestitch_finish ( void )
+{
+	if ( g_TileStitch.placed.size() > 0 )
+	{
+		undosys_multiplevents_start();
+		for ( auto it = g_TileStitch.placed.begin(); it != g_TileStitch.placed.end(); ++it )
+			for ( size_t i = 0; i < it->second.size(); i++ )
+				entity_createundoaction ( eUndoSys_Object_Add, it->second[i].e );
+		undosys_multiplevents_finish();
+		if ( t.gridentitystaticmode == 1 ) g.projectmodifiedstatic = 1;
+	}
+	tilestitch_resetlayout ( );
+	g_TileStitch.uSeed = (unsigned int)rand() + 1;
+}
+
+static void tilestitch_cancel ( void )
+{
+	std::vector<long long> keys;
+	for ( auto it = g_TileStitch.placed.begin(); it != g_TileStitch.placed.end(); ++it ) keys.push_back ( it->first );
+	for ( size_t i = 0; i < keys.size(); i++ ) tilestitch_clearcell ( keys[i] );
+	tilestitch_resetlayout ( );
+	extern bool bUpdateObjectList;
+	bUpdateObjectList = true;
+}
+
+static void tilestitch_deactivate ( void )
+{
+	g_TileStitch.bActive = false;
+	g_TileStitch.bCursorSeen = false;
+	g_TileStitch.iKitEntID = 0;
+	g_TileStitch.iCursorEntID = 0;
+}
+
+// called when something is about to be put on the cursor
+static void tilestitch_resolveconstructselection ( void )
+{
+	int iSel = t.inputsys.constructselection;
+	if ( iSel > 0 && iSel <= g.entidmaster && Len(t.entityprofile[iSel].tilefloor_s.Get()) > 0 )
+	{
+		std::vector<int> floors;
+		tilestitch_loadlist ( t.entityprofile[iSel].tilefloor_s.Get(), floors );
+		if ( floors.size() > 0 )
+		{
+			if ( g_TileStitch.bActive ) tilestitch_finish ( );
+			g_TileStitch.bActive = true;
+			g_TileStitch.bCursorSeen = false;
+			g_TileStitch.bAwaitMouseRelease = true;
+			g_TileStitch.iKitEntID = iSel;
+			g_TileStitch.iCursorEntID = floors[0];
+			g_TileStitch.floors = floors;
+			tilestitch_loadlist ( t.entityprofile[iSel].tilewallinner_s.Get(), g_TileStitch.wallsinner );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilewallouter_s.Get(), g_TileStitch.wallsouter );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilefoundation_s.Get(), g_TileStitch.foundations );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilecornerinner_s.Get(), g_TileStitch.cornersinner );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilecornerouter_s.Get(), g_TileStitch.cornersouter );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilebendinner_s.Get(), g_TileStitch.bendsinner );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilebendouter_s.Get(), g_TileStitch.bendsouter );
+			g_TileStitch.fTileSize = t.entityprofile[iSel].tilesize;
+			if ( g_TileStitch.fTileSize < 1.0f ) g_TileStitch.fTileSize = 100.0f;
+			float fRot = t.entityprofile[iSel].tilerotate;
+			g_TileStitch.iRotate = ( (int)floor ( fRot / 90.0f + 0.5f ) % 4 + 4 ) % 4;
+			g_TileStitch.fRotateExtra = fRot - (int)floor ( fRot / 90.0f + 0.5f ) * 90.0f;
+			g_TileStitch.bCornerReplaces = t.entityprofile[iSel].tilecornerreplaces != 0;
+			g_TileStitch.fHeightOffset = 0.0f;
+			g_TileStitch.uSeed = (unsigned int)rand() + 1;
+			tilestitch_resetlayout ( );
+			t.inputsys.constructselection = g_TileStitch.iCursorEntID;
+			t.refreshgrideditcursor = 1;
+		}
+	}
+}
+
+// called when the user clicks to place the cursor entity, returns true if the tile stitcher took the click
+static bool tilestitch_handleclick ( void )
+{
+	if ( g_TileStitch.bActive == false || t.gridentity != g_TileStitch.iCursorEntID ) return false;
+	if ( g_TileStitch.bAwaitMouseRelease ) return true;
+	g_TileStitch.bAwaitMouseRelease = true;
+	int x, z;
+	if ( tilestitch_pickcell ( &x, &z ) == false ) return true;
+	g_TileStitch.bStroke = true;
+	g_TileStitch.bStrokeErase = g_TileStitch.bEraseMode || ImGui::GetIO().KeyCtrl;
+	g_TileStitch.iStrokeStartX = x; g_TileStitch.iStrokeStartZ = z;
+	g_TileStitch.iStrokeLastX = x; g_TileStitch.iStrokeLastZ = z;
+	g_TileStitch.strokesnapshot = g_TileStitch.cells;
+	tilestitch_applystroke ( x, z );
+	return true;
+}
+
+// the panel controls (drawn inside Object Tools, or in a floating window if that is closed)
+void tilestitch_drawpanel ( void )
+{
+	if ( tilestitch_isdrawing() == false ) return;
+	g_TileStitch.iPanelDrawnFrame = ImGui::GetFrameCount();
+	ImGui::PushID ( "TileStitchPanel" );
+	ImGui::TextColored ( ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Tile Stitcher" );
+	ImGui::Text ( "Cells: %d   Pieces: %d", (int)g_TileStitch.cells.size(), tilestitch_piececount() );
+	ImGui::TextDisabled ( "Kit: %d floor, %d foundation", (int)g_TileStitch.floors.size(), (int)g_TileStitch.foundations.size() );
+	ImGui::TextDisabled ( "Inner: %d wall, %d corner, %d bend", (int)g_TileStitch.wallsinner.size(), (int)g_TileStitch.cornersinner.size(), (int)g_TileStitch.bendsinner.size() );
+	ImGui::TextDisabled ( "Outer: %d wall, %d corner, %d bend", (int)g_TileStitch.wallsouter.size(), (int)g_TileStitch.cornersouter.size(), (int)g_TileStitch.bendsouter.size() );
+	ImGui::TextDisabled ( "Click or drag on the terrain to paint." );
+	ImGui::TextDisabled ( "Hold Ctrl to erase." );
+	bool bChanged = false;
+	ImGui::Text ( "Draw:" ); ImGui::SameLine ( );
+	ImGui::RadioButton ( "Brush", &g_TileStitch.iMode, 1 ); ImGui::SameLine ( );
+	ImGui::RadioButton ( "Rectangle", &g_TileStitch.iMode, 2 );
+	ImGui::Checkbox ( "Erase", &g_TileStitch.bEraseMode );
+	ImGui::PushItemWidth ( 140 );
+	if ( ImGui::DragFloat ( "Height offset", &g_TileStitch.fHeightOffset, 1.0f, -10000.0f, 10000.0f, "%.0f" ) ) bChanged = true;
+	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "The floor sits at the ground height of the first painted cell plus this" );
+	const char* pRotItems[] = { "0", "90", "180", "270" };
+	if ( ImGui::Combo ( "Turn kit (deg)", &g_TileStitch.iRotate, pRotItems, 4 ) ) bChanged = true;
+	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Use if the kit was exported with walls on another side than +Z" );
+	ImGui::PopItemWidth ( );
+	if ( g_TileStitch.cornersinner.size() > 0 || g_TileStitch.cornersouter.size() > 0 )
+	{
+		if ( ImGui::Checkbox ( "Corners replace walls", &g_TileStitch.bCornerReplaces ) ) bChanged = true;
+		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "On: outer corners are L pieces holding both walls\nOff: outer corners are posts added where two walls meet" );
+	}
+	if ( ImGui::Button ( "Re-roll random pieces" ) ) { g_TileStitch.uSeed = (unsigned int)rand() + 1; bChanged = true; }
+	if ( bChanged ) tilestitch_rebuildall ( );
+	ImGui::Separator ( );
+	if ( ImGui::Button ( "Finish (Enter)" ) ) tilestitch_finish ( );
+	ImGui::SameLine ( );
+	if ( ImGui::Button ( "Cancel (Esc)" ) ) tilestitch_cancel ( );
+	ImGui::Separator ( );
+	ImGui::PopID ( );
+}
+
+// called every editor frame (inside the ImGui frame): hover cell, drag painting, keys and ending the tool
+static void tilestitch_update ( void )
+{
+	if ( g_TileStitch.bActive == false ) return;
+	bool bMouseDown = t.inputsys.mclick == 1 || ImGui::IsMouseDown(0);
+	if ( t.inputsys.mclick == 0 && !ImGui::IsMouseDown(0) ) g_TileStitch.bAwaitMouseRelease = false;
+
+	// cursor no longer holds the floor piece: keep what was painted and stop
+	if ( t.gridentity == g_TileStitch.iCursorEntID ) g_TileStitch.bCursorSeen = true;
+	if ( g_TileStitch.bCursorSeen && t.gridentity != g_TileStitch.iCursorEntID )
+	{
+		tilestitch_finish ( );
+		tilestitch_deactivate ( );
+		return;
+	}
+	if ( g_TileStitch.bCursorSeen == false ) return;
+
+	int x, z;
+	g_TileStitch.bHoverValid = tilestitch_pickcell ( &x, &z );
+	if ( g_TileStitch.bHoverValid ) { g_TileStitch.iHoverX = x; g_TileStitch.iHoverZ = z; }
+
+	// drag painting
+	if ( g_TileStitch.bStroke )
+	{
+		if ( bMouseDown == false ) g_TileStitch.bStroke = false;
+		else if ( g_TileStitch.bHoverValid && ( x != g_TileStitch.iStrokeLastX || z != g_TileStitch.iStrokeLastZ ) ) tilestitch_applystroke ( x, z );
+	}
+
+	bool bTyping = ImGui::GetIO().WantTextInput;
+	if ( !bTyping && ImGui::IsKeyPressed ( 27 ) ) tilestitch_cancel ( ); // ESC = cancel the layout
+	if ( !bTyping && ImGui::IsKeyPressed ( 13 ) ) tilestitch_finish ( ); // ENTER = finish
+
+	// Object Tools closed: show the panel in its own window
+	if ( ImGui::GetFrameCount() - g_TileStitch.iPanelDrawnFrame > 2 )
+	{
+		ImGui::SetNextWindowPos ( ImGui::GetMainViewport()->Pos + ImVec2(ImGui::GetMainViewport()->Size.x - 360, 140), ImGuiCond_FirstUseEver );
+		ImGui::Begin ( "Tile Stitcher##TileStitchPanel", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking );
+		tilestitch_drawpanel ( );
+		ImGui::End ( );
+		g_TileStitch.iPanelDrawnFrame = -10; // keep using this window until Object Tools draws the panel again
+	}
+}
 float fLastRubberBandX1 = 0.0f;
 float fLastRubberBandX2 = 0.0f;
 float fLastRubberBandY1 = 0.0f;
@@ -2832,6 +3424,9 @@ void mapeditorexecutable_loop(void)
 				bFullScreenBackbuffer = false;
 			}
 		}
+
+		// TILE STITCHER: hover cell, drag painting, keys, panel and auto-finish while painting a layout
+		tilestitch_update ( );
 
 		//#################
 		//#### Toolbar ####
@@ -6290,6 +6885,9 @@ void mapeditorexecutable_loop(void)
 				bool bDuplicate = false;
 				bool bChildWindowOpen = false;
 				bool bClickedTheLockUnlockButton = false;
+
+				// TILE STITCHER: tile settings at the top of Object Tools while painting a layout
+				tilestitch_drawpanel ( );
 
 				if (iActiveObj > 0)
 				{
@@ -19055,6 +19653,9 @@ void editor_constructionselection ( void )
 	// RANDOM POOL: swap a pool smart tile for one of its members
 	if ( t.inputsys.constructselection > 0 ) randompool_resolveconstructselection ( );
 
+	// TILE STITCHER: swap a tile kit FPE for its floor piece and start painting
+	if ( t.inputsys.constructselection > 0 ) tilestitch_resolveconstructselection ( );
+
 	if ( t.inputsys.constructselection>0 )
 	{
 		//  SINGLE ENTITY
@@ -23023,6 +23624,9 @@ void gridedit_mapediting ( void )
 
 					} //WICKED (!bPlaceEntity)
 
+					// TILE STITCHER: a click paints cells instead of placing the piece
+					if ( bPlaceEntity && t.gridentity != 0 && tilestitch_handleclick ( ) ) bPlaceEntity = false;
+
 					//  extract entity (RMB) or place entity (LMB)
 					if (bPlaceEntity)
 					{
@@ -26239,6 +26843,15 @@ void gridedit_displayentitycursor ( void )
 		{
 			PositionObject (  t.obj,t.gridentityposx_f,t.gridentityposy_f,t.gridentityposz_f );
 			RotateObject (  t.obj,t.gridentityrotatex_f,t.gridentityrotatey_f,t.gridentityrotatez_f );
+			// TILE STITCHER: show the floor piece on the grid cell under the mouse
+			{
+				float fTileX, fTileY, fTileZ, fTileYaw;
+				if ( tilestitch_cursorpos ( &fTileX, &fTileY, &fTileZ, &fTileYaw ) )
+				{
+					PositionObject ( t.obj, fTileX, fTileY, fTileZ );
+					RotateObject ( t.obj, 0.0f, fTileYaw, 0.0f );
+				}
+			}
 			t.tfinalscalex_f=t.gridentityscalex_f;
 			t.tfinalscaley_f=t.gridentityscaley_f;
 			t.tfinalscalez_f=t.gridentityscalez_f;
