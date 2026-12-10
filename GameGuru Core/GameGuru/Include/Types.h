@@ -5923,6 +5923,24 @@ struct entityprofiletype
 	float BackBufferZoom, BackBufferCamLeft, BackBufferCamUp, BackBufferRotateX, BackBufferRotateY;
 	int iThumbnailAnimset;
 	cstr keywords_s;
+	cstr pathsegment_s; // PATH TOOL: straight piece FPEs separated by |, empty if not a path
+	cstr pathdamaged_s; // PATH TOOL: damaged straight FPEs separated by |
+	cstr pathcorner_s; // PATH TOOL: sharp 90 degree corner FPEs separated by |
+	cstr pathend_s; // PATH TOOL: end piece FPEs separated by |
+	cstr pathgate_s; // PATH TOOL: (small) gate FPEs separated by |
+	cstr pathgatelarge_s; // PATH TOOL: large gate FPEs separated by |
+	cstr pathbend_s; // PATH TOOL: rounded 90 degree corner FPEs separated by |
+	int pathstretch; // PATH TOOL: 1 = stretch straights so they meet exactly
+	cstr pathcornerinv_s; // PATH TOOL: mirrored (inverse) sharp corner FPEs separated by |
+	cstr pathbendinv_s; // PATH TOOL: mirrored (inverse) rounded corner FPEs separated by |
+	cstr pathendinv_s; // PATH TOOL: mirrored (inverse) end piece FPEs separated by |
+	int pathflip; // PATH TOOL: 1 = the fence front faces the other side of the drawing direction
+	int pathdamagechance; // PATH TOOL: % of straights replaced by damaged ones
+	float pathcornerangle; // PATH TOOL: turns sharper than this (degrees) get a corner/bend tile
+	float pathspacing; // PATH TOOL: distance between pieces, 0 = piece length
+	float pathrotate; // PATH TOOL: extra yaw (degrees) applied to each piece
+	int pathsmooth; // PATH TOOL: 1 = smooth curve through points, 0 = straight lines
+	int pathfollowslope; // PATH TOOL: 1 = tilt pieces with the ground
 	bool bIsDecal;
 	bool bDecalInit;
 	int iDecalRows;
@@ -5954,6 +5972,24 @@ struct entityprofiletype
 		 BackBufferRotateY = -1.0f;
 		 iThumbnailAnimset = -1;
 		 keywords_s = "";
+		 pathsegment_s = "";
+		 pathdamaged_s = "";
+		 pathcorner_s = "";
+		 pathend_s = "";
+		 pathgate_s = "";
+		 pathgatelarge_s = "";
+		 pathbend_s = "";
+		 pathstretch = 1;
+		 pathcornerinv_s = "";
+		 pathbendinv_s = "";
+		 pathendinv_s = "";
+		 pathflip = 0;
+		 pathdamagechance = 15;
+		 pathcornerangle = 45.0f;
+		 pathspacing = 0.0f;
+		 pathrotate = 0.0f;
+		 pathsmooth = 1;
+		 pathfollowslope = 0;
 		 bIsDecal = false;
 		 iDecalRows = 0;
 		 iDecalColumns = 0;

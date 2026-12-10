@@ -261,6 +261,842 @@ int thumb_selected_group = -1;
 bool group_editing_on = false;
 bool bCreateNewGroupOnNextDrop = false;
 int iLastEntityOnCursor = 0;
+
+//
+// PATH TOOL
+// An FPE with 'pathsegment = piece.fpe' lines. When picked from the library, the first piece goes
+// on the cursor and each click on the terrain adds a control point. Pieces are laid along a smooth
+// curve through the points, aligned to it and sitting on the ground. Every piece list can have
+// several lines and one is picked at random per piece:
+//   pathsegment (straights), pathdamaged (+ pathdamagechance %), pathcorner (sharp 90 degree tiles),
+//   pathbend (rounded 90 degree tiles), pathend (start/end of the path, e.g. end posts or ruined ends),
+//   pathgate and pathgatelarge (at points marked as gates: G + click)
+// Fences have a front: straights and gates are turned 180 degrees to keep the front on the chosen side
+// (pathflip / Flip facing). Corner, bend and end tiles cannot be turned, so their mirrored versions go
+// in pathcornerinv, pathbendinv and pathendinv. A corner tile entered from its other leg turns the
+// other way with the same front, so one tile and its mirror cover left and right turns on both sides.
+// Corner and bend tiles have their pivot where the two fence lines meet; the tool reads their legs
+// from the model's bounding box.
+// Pieces are lined up by their bounding box along the kit axis (the long axis of the first straight),
+// so pivots of straights, ends and gates do not matter along the path.
+// The pieces are ordinary entities (rebuilt on each change), so save, load and export are unchanged.
+// Enter = finish, Backspace = remove last point, Esc = cancel.
+//
+struct pathpiecetype
+{
+	int entid = 0;
+	float umin = -50.0f, umax = 50.0f; // extent along the kit axis, relative to the pivot (scaled)
+	float vmin = -5.0f, vmax = 5.0f; // extent to the right of the kit axis, relative to the pivot (scaled)
+	// corner/bend tiles only: one leg along the kit axis, one to the side, both ending at the pivot
+	bool inv = false; // mirrored tile (from an ...inv list), used entered from its other leg
+	bool kitneg = true; // kit-axis leg is behind the pivot (-u), else in front (+u)
+	bool sideright = true; // side leg is to the right (+v), else to the left (-v)
+	float legkit = 50.0f, legside = 50.0f; // leg lengths from the pivot
+	int turn = 0; // +1 = turns right, -1 = turns left, when travel along the kit leg is +u
+	float length ( void ) const { return umax - umin; }
+};
+struct pathpointtype
+{
+	GGVECTOR3 p;
+	int gate = 0; // 0 = none, 1 = small, 2 = large, 3 = random
+};
+struct pathplacedtype
+{
+	int e = 0;
+	int entid = 0;
+};
+struct pathtooltype
+{
+	bool bActive = false;
+	bool bCursorSeen = false;
+	bool bAwaitMouseRelease = false;
+	int iPathEntID = 0;
+	int iSegmentEntID = 0; // the piece on the cursor (first straight)
+	bool bKitAlongX = false;
+	float fPieceLength = 100.0f;
+	float fSpacing = 0.0f;
+	float fRotate = 0.0f;
+	bool bSmooth = true;
+	bool bFollowSlope = false;
+	bool bStretch = true;
+	bool bFlip = false;
+	int iDamageChance = 15;
+	float fCornerAngle = 45.0f;
+	int iCornerStyle = 1; // 1 = sharp (pathcorner), 2 = rounded (pathbend), 3 = random
+	bool bNextIsGate = false;
+	int iGateChoice = 1; // 1 = small, 2 = large, 3 = random
+	unsigned int uSeed = 1;
+	int iPanelDrawnFrame = -10;
+	std::vector<pathpiecetype> straights, damaged, bends, corners, ends, endsinv, gates, gateslarge;
+	std::vector<pathpointtype> points;
+	std::vector<pathplacedtype> pieces;
+};
+pathtooltype g_PathTool;
+
+bool pathtool_isdrawing ( void )
+{
+	return g_PathTool.bActive && g_PathTool.bCursorSeen && t.gridentity == g_PathTool.iSegmentEntID;
+}
+
+static GGVECTOR3 pathtool_right ( GGVECTOR3 d ) { return GGVECTOR3 ( d.z, 0.0f, -d.x ); }
+static GGVECTOR3 pathtool_left ( GGVECTOR3 d ) { return GGVECTOR3 ( -d.z, 0.0f, d.x ); }
+static GGVECTOR3 pathtool_flatnormal ( GGVECTOR3 d )
+{
+	d.y = 0.0f;
+	float fLen = sqrt ( d.x * d.x + d.z * d.z );
+	if ( fLen < 0.0001f ) return GGVECTOR3 ( 0, 0, 1 );
+	return GGVECTOR3 ( d.x / fLen, 0.0f, d.z / fLen );
+}
+
+static int pathtool_loadentity ( const char* pFile )
+{
+	cstr sCheck = cstr("entitybank\\") + cstr((char*)pFile);
+	if ( FileExist ( sCheck.Get() ) == 0 ) return 0;
+	int iStoreEntID = t.entid;
+	cstr sStoreAddFile = t.addentityfile_s;
+	t.addentityfile_s = pFile;
+	entity_adduniqueentity ( false );
+	int iNewID = t.entid;
+	if ( t.talreadyloaded == 0 ) editor_filllibrary ( );
+	t.entid = iStoreEntID;
+	t.addentityfile_s = sStoreAddFile;
+	if ( iNewID > 0 && Len(t.entityprofile[iNewID].pathsegment_s.Get()) > 0 ) return 0; // no paths inside paths
+	return iNewID;
+}
+
+// load every 'a.fpe|b.fpe' entry of a list (sizes are measured later)
+static void pathtool_loadlist ( const char* pList, std::vector<pathpiecetype>& out )
+{
+	out.clear();
+	std::string sList = pList;
+	size_t start = 0;
+	while ( start < sList.size() )
+	{
+		size_t end = sList.find('|', start);
+		if ( end == std::string::npos ) end = sList.size();
+		if ( end > start )
+		{
+			pathpiecetype piece;
+			piece.entid = pathtool_loadentity ( sList.substr(start, end - start).c_str() );
+			if ( piece.entid > 0 ) out.push_back ( piece );
+		}
+		start = end + 1;
+	}
+}
+
+// bounding box of each piece in kit space: u along the kit axis, v to the right of it
+static void pathtool_measurelist ( std::vector<pathpiecetype>& list, bool bTiles )
+{
+	for ( size_t i = 0; i < list.size(); i++ )
+	{
+		pathpiecetype& piece = list[i];
+		int iObj = g.entitybankoffset + piece.entid;
+		if ( ObjectExist ( iObj ) == 1 && g_ObjectList[iObj] )
+		{
+			sObject* pObj = g_ObjectList[iObj];
+			if ( pObj->pInstanceOfObject ) pObj = pObj->pInstanceOfObject;
+			GGVECTOR3 vMin = pObj->collision.vecMin, vMax = pObj->collision.vecMax;
+			float fRawX = vMax.x - vMin.x, fRawZ = vMax.z - vMin.z;
+			float fScaleX = fRawX > 0.0001f ? ObjectSizeX ( iObj, 1 ) / fRawX : 1.0f;
+			float fScaleZ = fRawZ > 0.0001f ? ObjectSizeZ ( iObj, 1 ) / fRawZ : 1.0f;
+			if ( g_PathTool.bKitAlongX )
+			{
+				// u = x, v (right of +x) = -z
+				piece.umin = vMin.x * fScaleX; piece.umax = vMax.x * fScaleX;
+				piece.vmin = -vMax.z * fScaleZ; piece.vmax = -vMin.z * fScaleZ;
+			}
+			else
+			{
+				// u = z, v (right of +z) = x
+				piece.umin = vMin.z * fScaleZ; piece.umax = vMax.z * fScaleZ;
+				piece.vmin = vMin.x * fScaleX; piece.vmax = vMax.x * fScaleX;
+			}
+		}
+		if ( piece.umax - piece.umin < 1.0f ) piece.umax = piece.umin + 1.0f;
+		if ( bTiles )
+		{
+			// a 90 degree tile has one leg along the kit axis and one to the side, both ending at the pivot
+			piece.kitneg = -piece.umin > piece.umax;
+			piece.sideright = piece.vmax > -piece.vmin;
+			piece.legkit = piece.kitneg ? -piece.umin : piece.umax;
+			piece.legside = piece.sideright ? piece.vmax : -piece.vmin;
+			piece.turn = piece.sideright ? 1 : -1;
+		}
+	}
+}
+
+static unsigned int pathtool_hash ( unsigned int a, unsigned int b, unsigned int c )
+{
+	unsigned int h = a * 0x9E3779B1u;
+	h ^= b + 0x7F4A7C15u + (h << 6) + (h >> 2);
+	h ^= c * 0x85EBCA6Bu + (h << 6) + (h >> 2);
+	h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+	return h;
+}
+
+static const pathpiecetype& pathtool_pick ( const std::vector<pathpiecetype>& list, unsigned int h )
+{
+	return list[h % list.size()];
+}
+
+static bool pathtool_hasgates ( void )
+{
+	return g_PathTool.gates.size() > 0 || g_PathTool.gateslarge.size() > 0;
+}
+
+// the gate piece for a point marked as a gate (NULL if none)
+static const pathpiecetype* pathtool_gatepiece ( int iPoint )
+{
+	if ( iPoint < 0 ) return NULL;
+	int iType = g_PathTool.points[iPoint].gate;
+	if ( iType == 0 || pathtool_hasgates() == false ) return NULL;
+	if ( iType == 3 ) iType = 1 + ( pathtool_hash ( g_PathTool.uSeed, iPoint, 6 ) % 2 );
+	const std::vector<pathpiecetype>* pList = iType == 2 ? &g_PathTool.gateslarge : &g_PathTool.gates;
+	if ( pList->empty() ) pList = iType == 2 ? &g_PathTool.gates : &g_PathTool.gateslarge;
+	return &pathtool_pick ( *pList, pathtool_hash ( g_PathTool.uSeed, iPoint, 5 ) );
+}
+
+// a corner/bend tile that turns the requested way with the front on the chosen side (NULL if none)
+// *pReversed = the tile is entered from its side leg when its kit leg is behind the pivot, or the other way
+static const pathpiecetype* pathtool_tilepiece ( int iPoint, int iTurn, bool* pReversed )
+{
+	int iStyle = g_PathTool.iCornerStyle;
+	if ( iStyle == 3 ) iStyle = 1 + ( pathtool_hash ( g_PathTool.uSeed, iPoint, 8 ) % 2 );
+	for ( int iTry = 0; iTry < 2; iTry++ )
+	{
+		const std::vector<pathpiecetype>& list = ( (iStyle == 2) != (iTry == 1) ) ? g_PathTool.bends : g_PathTool.corners;
+		std::vector<const pathpiecetype*> candidates;
+		for ( size_t i = 0; i < list.size(); i++ )
+		{
+			bool bReversed = list[i].inv != g_PathTool.bFlip;
+			if ( ( bReversed ? -list[i].turn : list[i].turn ) == iTurn ) candidates.push_back ( &list[i] );
+		}
+		if ( candidates.size() > 0 )
+		{
+			const pathpiecetype* pTile = candidates[pathtool_hash ( g_PathTool.uSeed, iPoint, 7 ) % candidates.size()];
+			*pReversed = pTile->inv != g_PathTool.bFlip;
+			return pTile;
+		}
+	}
+	return NULL;
+}
+
+static float pathtool_getspacing ( void )
+{
+	float fSpacing = g_PathTool.fSpacing;
+	if ( fSpacing <= 0.0f ) fSpacing = g_PathTool.fPieceLength;
+	if ( fSpacing < 1.0f ) fSpacing = 1.0f;
+	return fSpacing;
+}
+
+// remove the pieces laid so far (they are only a preview until the path is finished)
+static void pathtool_deletepieces ( void )
+{
+	bool bStoreMoved = g_UndoSysObjectIsBeingMoved;
+	g_UndoSysObjectIsBeingMoved = false;
+	int iStoreSelect = t.tentitytoselect;
+	for ( size_t i = 0; i < g_PathTool.pieces.size(); i++ )
+	{
+		int e = g_PathTool.pieces[i].e;
+		if ( e > 0 && e <= g.entityelementlist && t.entityelement[e].bankindex == g_PathTool.pieces[i].entid )
+		{
+			DeleteEntityFromLists ( e );
+			t.tentitytoselect = e;
+			entity_deleteentityfrommap ( );
+		}
+	}
+	g_PathTool.pieces.clear();
+	t.tentitytoselect = iStoreSelect;
+	g_UndoSysObjectIsBeingMoved = bStoreMoved;
+}
+
+// sample control points (XZ only) into a dense polyline, and the distance of each control point
+static void pathtool_buildpolyline ( const std::vector<GGVECTOR3>& pts, std::vector<GGVECTOR3>& line, std::vector<float>& cum, std::vector<float>& ctrldist )
+{
+	line.clear(); cum.clear(); ctrldist.clear();
+	int n = (int)pts.size();
+	std::vector<int> ctrlindex;
+	if ( g_PathTool.bSmooth == false || n == 2 )
+	{
+		for ( int i = 0; i < n; i++ ) { ctrlindex.push_back ( (int)line.size() ); line.push_back ( pts[i] ); }
+	}
+	else
+	{
+		const int iSteps = 24;
+		for ( int i = 0; i < n - 1; i++ )
+		{
+			GGVECTOR3 p0 = pts[i > 0 ? i - 1 : i];
+			GGVECTOR3 p1 = pts[i];
+			GGVECTOR3 p2 = pts[i + 1];
+			GGVECTOR3 p3 = pts[i + 2 < n ? i + 2 : i + 1];
+			ctrlindex.push_back ( (int)line.size() );
+			for ( int s = 0; s < iSteps; s++ )
+			{
+				float u = (float)s / (float)iSteps;
+				float u2 = u * u, u3 = u2 * u;
+				// Catmull-Rom through p1..p2
+				GGVECTOR3 p;
+				p.x = 0.5f * ((2.0f * p1.x) + (-p0.x + p2.x) * u + (2.0f * p0.x - 5.0f * p1.x + 4.0f * p2.x - p3.x) * u2 + (-p0.x + 3.0f * p1.x - 3.0f * p2.x + p3.x) * u3);
+				p.z = 0.5f * ((2.0f * p1.z) + (-p0.z + p2.z) * u + (2.0f * p0.z - 5.0f * p1.z + 4.0f * p2.z - p3.z) * u2 + (-p0.z + 3.0f * p1.z - 3.0f * p2.z + p3.z) * u3);
+				p.y = 0.0f;
+				line.push_back ( p );
+			}
+		}
+		ctrlindex.push_back ( (int)line.size() );
+		line.push_back ( pts[n - 1] );
+	}
+	cum.push_back ( 0.0f );
+	for ( size_t i = 1; i < line.size(); i++ )
+	{
+		float dx = line[i].x - line[i - 1].x, dz = line[i].z - line[i - 1].z;
+		cum.push_back ( cum[i - 1] + sqrt ( dx * dx + dz * dz ) );
+	}
+	for ( size_t i = 0; i < ctrlindex.size(); i++ ) ctrldist.push_back ( cum[ctrlindex[i]] );
+}
+
+// point at distance fDist along the polyline (extends past either end)
+static GGVECTOR3 pathtool_pointat ( const std::vector<GGVECTOR3>& line, const std::vector<float>& cum, float fDist )
+{
+	int n = (int)line.size();
+	for ( int i = 1; i < n; i++ )
+	{
+		if ( fDist <= cum[i] || i == n - 1 )
+		{
+			float fSegLen = cum[i] - cum[i - 1];
+			float f = fSegLen > 0.0001f ? (fDist - cum[i - 1]) / fSegLen : 0.0f;
+			GGVECTOR3 p;
+			p.x = line[i - 1].x + (line[i].x - line[i - 1].x) * f;
+			p.z = line[i - 1].z + (line[i].z - line[i - 1].z) * f;
+			p.y = 0.0f;
+			return p;
+		}
+	}
+	return line[0];
+}
+
+// rotation (DBP euler XYZ, degrees) that turns the kit axis to fwd, keeping the piece upright
+static void pathtool_rotationfor ( GGVECTOR3 fwd, bool bTilt, float* pRX, float* pRY, float* pRZ )
+{
+	float fYaw = GGToDegree ( atan2 ( fwd.x, fwd.z ) );
+	if ( g_PathTool.bKitAlongX ) fYaw -= 90.0f;
+	fYaw += g_PathTool.fRotate;
+	if ( bTilt == false || fabs(fwd.y) < 0.0001f )
+	{
+		*pRX = 0.0f; *pRY = fYaw; *pRZ = 0.0f;
+		return;
+	}
+	// row-vector matrix whose rows are the piece's local X, Y and Z axes in world space
+	GGVECTOR3 f = fwd; GGVec3Normalize ( &f, &f );
+	GGVECTOR3 up = GGVECTOR3 ( 0, 1, 0 );
+	GGVECTOR3 u = up - f * GGVec3Dot ( &up, &f ); GGVec3Normalize ( &u, &u );
+	GGVECTOR3 r0, r1 = u, r2;
+	if ( g_PathTool.bKitAlongX ) { r0 = f; GGVec3Cross ( &r2, &r0, &r1 ); }
+	else { r2 = f; GGVec3Cross ( &r0, &r1, &r2 ); }
+	// extra yaw about the piece's own up axis first
+	if ( g_PathTool.fRotate != 0.0f )
+	{
+		float a = GGToRadian ( g_PathTool.fRotate ), c = cos(a), s = sin(a);
+		GGVECTOR3 n0 = r0 * c - r2 * s; // RotationY rows: (c,0,-s) and (s,0,c)
+		GGVECTOR3 n2 = r0 * s + r2 * c;
+		r0 = n0; r2 = n2;
+	}
+	// decompose M = Rx * Ry * Rz (DBP rotation order XYZ)
+	float b = atan2 ( -r0.z, sqrt ( r0.x * r0.x + r0.y * r0.y ) );
+	float a = atan2 ( r1.z, r2.z );
+	float g2 = atan2 ( r0.y, r0.x );
+	*pRX = GGToDegree ( a ); *pRY = GGToDegree ( b ); *pRZ = GGToDegree ( g2 );
+}
+
+// add one piece to the map with its pivot at x,y,z and its kit axis along fwd, stretched along the kit axis
+// (uses the cursor entity variables, the caller restores them)
+static void pathtool_addpiece ( int iEntID, float x, float y, float z, GGVECTOR3 fwd, bool bTilt, float fStretch )
+{
+	if ( fabs(fwd.x) + fabs(fwd.z) < 0.0001f ) return;
+	if ( t.gridentity != iEntID )
+	{
+		t.gridentity = iEntID;
+		t.entid = iEntID;
+		entity_fillgrideleproffromprofile ( );
+		t.grideleprof.bUseFPESettings = true;
+		t.grideleprof.isProjectGlobal = false;
+	}
+	float fScale = t.entityprofile[iEntID].scale;
+	t.gridentityscalex_f = fScale;
+	t.gridentityscaley_f = fScale;
+	t.gridentityscalez_f = fScale;
+	if ( g_PathTool.bKitAlongX ) t.gridentityscalex_f = fScale * fStretch;
+	else t.gridentityscalez_f = fScale * fStretch;
+	float rx, ry, rz;
+	pathtool_rotationfor ( fwd, bTilt, &rx, &ry, &rz );
+	t.gridentityposx_f = x; t.gridentityposy_f = y; t.gridentityposz_f = z;
+	t.gridentityrotatex_f = rx; t.gridentityrotatey_f = ry; t.gridentityrotatez_f = rz;
+	t.gridentityrotatequatmode = 0;
+	t.gridentityrotatequatx_f = 0; t.gridentityrotatequaty_f = 0; t.gridentityrotatequatz_f = 0; t.gridentityrotatequatw_f = 1;
+	t.gridentitypreferelementindex = 0;
+	t.gridentityoverwritemode = 0;
+	extern bool bNextObjectMustBeClone;
+	bNextObjectMustBeClone = false;
+	entity_addentitytomap ( );
+	if ( t.e > 0 )
+	{
+		pathplacedtype placed;
+		placed.e = t.e;
+		placed.entid = iEntID;
+		g_PathTool.pieces.push_back ( placed );
+	}
+}
+
+// add a piece whose bounding box spans dA..dB along the polyline
+// bReverse = the piece faces back along the path (its join side is at dB)
+static void pathtool_addpiecebetween ( const pathpiecetype& piece, const std::vector<GGVECTOR3>& line, const std::vector<float>& cum, float dA, float dB, bool bReverse, bool bAllowStretch )
+{
+	GGVECTOR3 pA = pathtool_pointat ( line, cum, dA );
+	GGVECTOR3 pB = pathtool_pointat ( line, cum, dB );
+	GGVECTOR3 chord = pB - pA; chord.y = 0.0f;
+	float fChord = sqrt ( chord.x * chord.x + chord.z * chord.z );
+	if ( fChord < 0.001f ) return;
+	GGVECTOR3 fhat = chord / fChord;
+	float fStretch = 1.0f;
+	if ( bAllowStretch && g_PathTool.bStretch ) fStretch = fChord / piece.length();
+	// pivot position along the chord
+	float fPivot = bReverse ? fChord + piece.umin * fStretch : -piece.umin * fStretch;
+	GGVECTOR3 pos = pA + fhat * fPivot;
+	pA.y = BT_GetGroundHeight ( t.terrain.TerrainID, pA.x, pA.z );
+	pB.y = BT_GetGroundHeight ( t.terrain.TerrainID, pB.x, pB.z );
+	bool bTilt = g_PathTool.bFollowSlope;
+	float fFrac = fPivot / fChord;
+	pos.y = bTilt ? pA.y + (pB.y - pA.y) * fFrac : BT_GetGroundHeight ( t.terrain.TerrainID, pos.x, pos.z );
+	GGVECTOR3 fwd = pB - pA;
+	if ( bTilt == false ) fwd.y = 0.0f;
+	if ( bReverse ) fwd = -fwd;
+	pathtool_addpiece ( piece.entid, pos.x, pos.y, pos.z, fwd, bTilt, fStretch );
+}
+
+// lay one run of the path (between path ends and/or corner tiles)
+// iStartPoint/iEndPoint: path point index at each end, or -1 if that end joins a corner tile
+static void pathtool_layrun ( const std::vector<GGVECTOR3>& ctrl, const std::vector<int>& ctrlpoint, int iStartPoint, int iEndPoint, int iRunKey )
+{
+	if ( ctrl.size() < 2 ) return;
+	std::vector<GGVECTOR3> line;
+	std::vector<float> cum, ctrldist;
+	pathtool_buildpolyline ( ctrl, line, cum, ctrldist );
+	float fTotal = cum.back();
+	if ( fTotal < 1.0f ) return;
+	std::vector<std::pair<float, float>> reserved;
+
+	// path ends: gate or end piece
+	for ( int iSide = 0; iSide < 2; iSide++ )
+	{
+		int iPoint = iSide == 0 ? iStartPoint : iEndPoint;
+		if ( iPoint < 0 ) continue;
+		const pathpiecetype* pGate = pathtool_gatepiece ( iPoint );
+		if ( pGate )
+		{
+			float a = iSide == 0 ? 0.0f : fTotal - pGate->length();
+			reserved.push_back ( std::make_pair ( a, a + pGate->length() ) );
+			pathtool_addpiecebetween ( *pGate, line, cum, a, a + pGate->length(), g_PathTool.bFlip, false );
+		}
+		else if ( g_PathTool.ends.size() > 0 || g_PathTool.endsinv.size() > 0 )
+		{
+			// an end piece points out of the path; at the start it is turned round, which swaps its front,
+			// so the mirrored version keeps the front on the chosen side
+			bool bWantInv = ( iSide == 0 ) != g_PathTool.bFlip;
+			const std::vector<pathpiecetype>* pList = bWantInv ? &g_PathTool.endsinv : &g_PathTool.ends;
+			if ( pList->empty() ) pList = bWantInv ? &g_PathTool.ends : &g_PathTool.endsinv;
+			const pathpiecetype& ep = pathtool_pick ( *pList, pathtool_hash ( g_PathTool.uSeed, iPoint, 3 ) );
+			float a = iSide == 0 ? 0.0f : fTotal - ep.length();
+			reserved.push_back ( std::make_pair ( a, a + ep.length() ) );
+			pathtool_addpiecebetween ( ep, line, cum, a, a + ep.length(), iSide == 0, false );
+		}
+	}
+
+	// gates in the middle of the run
+	for ( int k = 1; k < (int)ctrldist.size() - 1; k++ )
+	{
+		const pathpiecetype* pGate = pathtool_gatepiece ( ctrlpoint[k] );
+		if ( pGate == NULL ) continue;
+		float a = ctrldist[k] - pGate->length() * 0.5f;
+		reserved.push_back ( std::make_pair ( a, a + pGate->length() ) );
+		pathtool_addpiecebetween ( *pGate, line, cum, a, a + pGate->length(), g_PathTool.bFlip, false );
+	}
+
+	// fill the gaps with straights (some of them damaged)
+	float fSpacing = pathtool_getspacing ( );
+	std::sort ( reserved.begin(), reserved.end() );
+	float fFree = 0.0f;
+	int iPieceNumber = 0;
+	for ( size_t r = 0; r <= reserved.size(); r++ )
+	{
+		float fGapEnd = r < reserved.size() ? reserved[r].first : fTotal;
+		if ( fGapEnd > fTotal ) fGapEnd = fTotal;
+		float fLen = fGapEnd - fFree;
+		if ( fLen > fSpacing * 0.25f )
+		{
+			int iCount = (int)(fLen / fSpacing + 0.5f);
+			if ( iCount < 1 ) iCount = 1;
+			if ( iCount > 1000 ) iCount = 1000;
+			float fStep = fLen / iCount;
+			for ( int j = 0; j < iCount; j++ )
+			{
+				unsigned int h = pathtool_hash ( g_PathTool.uSeed, iRunKey * 4096 + iPieceNumber, 1 );
+				const pathpiecetype* pPiece = &pathtool_pick ( g_PathTool.straights, h );
+				if ( g_PathTool.damaged.size() > 0 )
+				{
+					unsigned int hd = pathtool_hash ( g_PathTool.uSeed, iRunKey * 4096 + iPieceNumber, 2 );
+					if ( (int)(hd % 100) < g_PathTool.iDamageChance ) pPiece = &pathtool_pick ( g_PathTool.damaged, hd >> 8 );
+				}
+				float dA = fFree + j * fStep, dB = fFree + (j + 1) * fStep;
+				if ( g_PathTool.bStretch == false )
+				{
+					// natural length, centred in its slot
+					float fMid = ( dA + dB ) * 0.5f;
+					dA = fMid - pPiece->length() * 0.5f;
+					dB = fMid + pPiece->length() * 0.5f;
+				}
+				pathtool_addpiecebetween ( *pPiece, line, cum, dA, dB, g_PathTool.bFlip, true );
+				iPieceNumber++;
+			}
+		}
+		if ( r < reserved.size() && reserved[r].second > fFree ) fFree = reserved[r].second;
+	}
+}
+
+// lay the pieces along the current points
+static void pathtool_rebuild ( void )
+{
+	pathtool_deletepieces ( );
+	int n = (int)g_PathTool.points.size();
+	if ( n < 2 || g_PathTool.straights.empty() ) return;
+
+	// keep the cursor entity settings, pathtool_addpiece changes them
+	int iStoreGridEntity = t.gridentity;
+	int iStoreEntID = t.entid;
+	entityeleproftype storeEleProf = t.grideleprof;
+	float fStoreSX = t.gridentityscalex_f, fStoreSY = t.gridentityscaley_f, fStoreSZ = t.gridentityscalez_f;
+	float fStorePX = t.gridentityposx_f, fStorePY = t.gridentityposy_f, fStorePZ = t.gridentityposz_f;
+	float fStoreRX = t.gridentityrotatex_f, fStoreRY = t.gridentityrotatey_f, fStoreRZ = t.gridentityrotatez_f;
+	int iStoreQuatMode = t.gridentityrotatequatmode;
+	float fStoreQX = t.gridentityrotatequatx_f, fStoreQY = t.gridentityrotatequaty_f, fStoreQZ = t.gridentityrotatequatz_f, fStoreQW = t.gridentityrotatequatw_f;
+	int iStorePrefer = t.gridentitypreferelementindex;
+	int iStoreOverwrite = t.gridentityoverwritemode;
+	int iStoreE = t.e;
+
+	// walk the points; where the path turns sharply, a 90 degree tile goes on the point and splits the runs
+	bool bHaveTiles = g_PathTool.corners.size() > 0 || g_PathTool.bends.size() > 0;
+	std::vector<GGVECTOR3> ctrl;
+	std::vector<int> ctrlpoint;
+	ctrl.push_back ( g_PathTool.points[0].p ); ctrlpoint.push_back ( 0 );
+	int iRunStartPoint = 0; // path point index at the run start, -1 if it starts at a tile
+	int iRunKey = 0;
+	for ( int i = 1; i < n; i++ )
+	{
+		GGVECTOR3 pi = g_PathTool.points[i].p; pi.y = 0.0f;
+		if ( bHaveTiles && i < n - 1 && g_PathTool.points[i].gate == 0 )
+		{
+			GGVECTOR3 prev = ctrl.back();
+			GGVECTOR3 din = pathtool_flatnormal ( pi - prev );
+			GGVECTOR3 dnext = pi - prev; dnext.y = 0.0f;
+			GGVECTOR3 dclick = g_PathTool.points[i + 1].p - pi; dclick.y = 0.0f;
+			float fLenIn = GGVec3Length ( &dnext ), fLenOut = GGVec3Length ( &dclick );
+			if ( fLenIn > 0.001f && fLenOut > 0.001f )
+			{
+				GGVECTOR3 dout = dclick / fLenOut;
+				float fCos = GGVec3Dot ( &din, &dout );
+				if ( fCos > 1.0f ) fCos = 1.0f;
+				if ( fCos < -1.0f ) fCos = -1.0f;
+				if ( GGToDegree ( acos ( fCos ) ) > g_PathTool.fCornerAngle )
+				{
+					GGVECTOR3 r = pathtool_right ( din );
+					int iTurn = GGVec3Dot ( &dout, &r ) > 0.0f ? 1 : -1;
+					bool bReversed = false;
+					const pathpiecetype* pTile = pathtool_tilepiece ( i, iTurn, &bReversed );
+					if ( pTile )
+					{
+						// enter by the kit leg when it is behind the pivot (normal use), else by the side leg
+						bool bEnterKit = pTile->kitneg != bReversed;
+						float fLegIn = bEnterKit ? pTile->legkit : pTile->legside;
+						float fLegOut = bEnterKit ? pTile->legside : pTile->legkit;
+						GGVECTOR3 dexit = iTurn > 0 ? pathtool_right ( din ) : pathtool_left ( din );
+						// end the incoming run where the tile's entry leg ends
+						GGVECTOR3 entry = pi - din * fLegIn;
+						GGVECTOR3 toentry = entry - prev;
+						if ( GGVec3Dot ( &toentry, &din ) > 1.0f ) { ctrl.push_back ( entry ); ctrlpoint.push_back ( -1 ); }
+						pathtool_layrun ( ctrl, ctrlpoint, iRunStartPoint, -1, iRunKey );
+						// the tile, its pivot on the point, its kit axis turned so it enters along din
+						// world direction of the tile's +u, so that its entry travel direction lines up with din
+						GGVECTOR3 kit;
+						if ( bEnterKit ) kit = pTile->kitneg ? din : -din; // travel +u or -u = din
+						else kit = pTile->sideright ? pathtool_left ( -din ) : pathtool_left ( din ); // travel -v or +v = din
+						pathtool_addpiece ( pTile->entid, pi.x, BT_GetGroundHeight ( t.terrain.TerrainID, pi.x, pi.z ), pi.z, kit, false, 1.0f );
+						// the next run starts at the exit leg and leaves straight for a short way
+						GGVECTOR3 exitpos = pi + dexit * fLegOut;
+						ctrl.clear(); ctrlpoint.clear();
+						ctrl.push_back ( exitpos ); ctrlpoint.push_back ( -1 );
+						GGVECTOR3 tonext = g_PathTool.points[i + 1].p - exitpos; tonext.y = 0.0f;
+						float fAhead = GGVec3Dot ( &tonext, &dexit );
+						float fLead = pathtool_getspacing ( ) * 0.5f;
+						if ( fLead > fAhead * 0.4f ) fLead = fAhead * 0.4f;
+						if ( fLead > 1.0f ) { ctrl.push_back ( exitpos + dexit * fLead ); ctrlpoint.push_back ( -1 ); }
+						iRunStartPoint = -1;
+						iRunKey = i;
+						continue;
+					}
+				}
+			}
+		}
+		ctrl.push_back ( pi ); ctrlpoint.push_back ( i );
+	}
+	pathtool_layrun ( ctrl, ctrlpoint, iRunStartPoint, n - 1, iRunKey );
+
+	// restore the cursor entity
+	t.gridentity = iStoreGridEntity;
+	t.entid = iStoreEntID;
+	t.grideleprof = storeEleProf;
+	t.gridentityscalex_f = fStoreSX; t.gridentityscaley_f = fStoreSY; t.gridentityscalez_f = fStoreSZ;
+	t.gridentityposx_f = fStorePX; t.gridentityposy_f = fStorePY; t.gridentityposz_f = fStorePZ;
+	t.gridentityrotatex_f = fStoreRX; t.gridentityrotatey_f = fStoreRY; t.gridentityrotatez_f = fStoreRZ;
+	t.gridentityrotatequatmode = iStoreQuatMode;
+	t.gridentityrotatequatx_f = fStoreQX; t.gridentityrotatequaty_f = fStoreQY; t.gridentityrotatequatz_f = fStoreQZ; t.gridentityrotatequatw_f = fStoreQW;
+	t.gridentitypreferelementindex = iStorePrefer;
+	t.gridentityoverwritemode = iStoreOverwrite;
+	t.e = iStoreE;
+	extern bool bUpdateObjectList;
+	bUpdateObjectList = true;
+}
+
+// keep the pieces as normal entities (one undo step removes the whole path)
+static void pathtool_finish ( void )
+{
+	if ( g_PathTool.pieces.size() > 0 )
+	{
+		undosys_multiplevents_start();
+		for ( size_t i = 0; i < g_PathTool.pieces.size(); i++ )
+			entity_createundoaction ( eUndoSys_Object_Add, g_PathTool.pieces[i].e );
+		undosys_multiplevents_finish();
+		if ( t.gridentitystaticmode == 1 ) g.projectmodifiedstatic = 1;
+	}
+	g_PathTool.pieces.clear();
+	g_PathTool.points.clear();
+	g_PathTool.bNextIsGate = false;
+	g_PathTool.uSeed = (unsigned int)rand() + 1;
+}
+
+static void pathtool_cancel ( void )
+{
+	pathtool_deletepieces ( );
+	g_PathTool.points.clear();
+	g_PathTool.bNextIsGate = false;
+}
+
+static void pathtool_deactivate ( void )
+{
+	g_PathTool.bActive = false;
+	g_PathTool.bCursorSeen = false;
+	g_PathTool.iPathEntID = 0;
+	g_PathTool.iSegmentEntID = 0;
+}
+
+// called when something is about to be put on the cursor
+static void pathtool_resolveconstructselection ( void )
+{
+	int iSel = t.inputsys.constructselection;
+	if ( iSel > 0 && iSel <= g.entidmaster && Len(t.entityprofile[iSel].pathsegment_s.Get()) > 0 )
+	{
+		std::vector<pathpiecetype> straights;
+		pathtool_loadlist ( t.entityprofile[iSel].pathsegment_s.Get(), straights );
+		if ( straights.size() > 0 )
+		{
+			if ( g_PathTool.bActive ) pathtool_finish ( );
+			g_PathTool.bActive = true;
+			g_PathTool.bCursorSeen = false;
+			g_PathTool.bAwaitMouseRelease = true;
+			g_PathTool.iPathEntID = iSel;
+			g_PathTool.iSegmentEntID = straights[0].entid;
+			g_PathTool.straights = straights;
+			pathtool_loadlist ( t.entityprofile[iSel].pathdamaged_s.Get(), g_PathTool.damaged );
+			pathtool_loadlist ( t.entityprofile[iSel].pathbend_s.Get(), g_PathTool.bends );
+			pathtool_loadlist ( t.entityprofile[iSel].pathcorner_s.Get(), g_PathTool.corners );
+			{
+				std::vector<pathpiecetype> inv;
+				pathtool_loadlist ( t.entityprofile[iSel].pathbendinv_s.Get(), inv );
+				for ( size_t i = 0; i < inv.size(); i++ ) { inv[i].inv = true; g_PathTool.bends.push_back ( inv[i] ); }
+				pathtool_loadlist ( t.entityprofile[iSel].pathcornerinv_s.Get(), inv );
+				for ( size_t i = 0; i < inv.size(); i++ ) { inv[i].inv = true; g_PathTool.corners.push_back ( inv[i] ); }
+			}
+			pathtool_loadlist ( t.entityprofile[iSel].pathendinv_s.Get(), g_PathTool.endsinv );
+			pathtool_loadlist ( t.entityprofile[iSel].pathend_s.Get(), g_PathTool.ends );
+			pathtool_loadlist ( t.entityprofile[iSel].pathgate_s.Get(), g_PathTool.gates );
+			pathtool_loadlist ( t.entityprofile[iSel].pathgatelarge_s.Get(), g_PathTool.gateslarge );
+			// the first straight decides which model axis runs along the path
+			g_PathTool.bKitAlongX = false;
+			int iObj = g.entitybankoffset + g_PathTool.iSegmentEntID;
+			if ( ObjectExist ( iObj ) == 1 ) g_PathTool.bKitAlongX = ObjectSizeX ( iObj, 1 ) > ObjectSizeZ ( iObj, 1 );
+			pathtool_measurelist ( g_PathTool.straights, false );
+			pathtool_measurelist ( g_PathTool.damaged, false );
+			pathtool_measurelist ( g_PathTool.bends, true );
+			pathtool_measurelist ( g_PathTool.corners, true );
+			pathtool_measurelist ( g_PathTool.ends, false );
+			pathtool_measurelist ( g_PathTool.endsinv, false );
+			pathtool_measurelist ( g_PathTool.gates, false );
+			pathtool_measurelist ( g_PathTool.gateslarge, false );
+			g_PathTool.iCornerStyle = g_PathTool.corners.size() > 0 ? 1 : 2;
+			g_PathTool.iGateChoice = g_PathTool.gates.size() > 0 ? 1 : 2;
+			g_PathTool.fPieceLength = g_PathTool.straights[0].length();
+			g_PathTool.fSpacing = t.entityprofile[iSel].pathspacing;
+			g_PathTool.fRotate = t.entityprofile[iSel].pathrotate;
+			g_PathTool.bSmooth = t.entityprofile[iSel].pathsmooth != 0;
+			g_PathTool.bFollowSlope = t.entityprofile[iSel].pathfollowslope != 0;
+			g_PathTool.iDamageChance = t.entityprofile[iSel].pathdamagechance;
+			g_PathTool.bStretch = t.entityprofile[iSel].pathstretch != 0;
+			g_PathTool.bFlip = t.entityprofile[iSel].pathflip != 0;
+			g_PathTool.fCornerAngle = t.entityprofile[iSel].pathcornerangle;
+			g_PathTool.bNextIsGate = false;
+			g_PathTool.uSeed = (unsigned int)rand() + 1;
+			g_PathTool.points.clear();
+			g_PathTool.pieces.clear();
+			t.inputsys.constructselection = g_PathTool.iSegmentEntID;
+			t.refreshgrideditcursor = 1;
+		}
+	}
+}
+
+// called when the user clicks to place the cursor entity, returns true if the path tool took the click
+static bool pathtool_handleclick ( void )
+{
+	if ( g_PathTool.bActive == false || t.gridentity != g_PathTool.iSegmentEntID ) return false;
+	if ( g_PathTool.bAwaitMouseRelease ) return true;
+	g_PathTool.bAwaitMouseRelease = true;
+	pathpointtype point;
+	point.p = GGVECTOR3 ( t.gridentityposx_f, 0.0f, t.gridentityposz_f );
+	point.gate = ( g_PathTool.bNextIsGate || ImGui::IsKeyDown ( 71 ) ) ? g_PathTool.iGateChoice : 0; // G held = gate
+	if ( g_PathTool.points.size() > 0 )
+	{
+		GGVECTOR3 d = point.p - g_PathTool.points.back().p;
+		if ( fabs(d.x) + fabs(d.z) < 1.0f ) return true; // ignore double click on the same spot
+	}
+	g_PathTool.bNextIsGate = false;
+	g_PathTool.points.push_back ( point );
+	pathtool_rebuild ( );
+	return true;
+}
+
+static void pathtool_removelastpoint ( void )
+{
+	if ( g_PathTool.points.size() == 0 ) return;
+	g_PathTool.points.pop_back ( );
+	pathtool_rebuild ( );
+}
+
+// the panel controls (drawn inside Object Tools, or in a floating window if that is closed)
+void pathtool_drawpanel ( void )
+{
+	if ( pathtool_isdrawing() == false ) return;
+	g_PathTool.iPanelDrawnFrame = ImGui::GetFrameCount();
+	ImGui::PushID ( "PathToolPanel" );
+	ImGui::TextColored ( ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Path Tool" );
+	ImGui::Text ( "Points: %d   Pieces: %d", (int)g_PathTool.points.size(), (int)g_PathTool.pieces.size() );
+	ImGui::TextDisabled ( "Click the terrain to add points." );
+	ImGui::TextDisabled ( "Hold G while clicking to add a gate." );
+	bool bChanged = false;
+	if ( pathtool_hasgates() )
+	{
+		if ( g_PathTool.gates.size() > 0 && g_PathTool.gateslarge.size() > 0 )
+		{
+			ImGui::Text ( "Gate:" ); ImGui::SameLine ( );
+			ImGui::RadioButton ( "Small", &g_PathTool.iGateChoice, 1 ); ImGui::SameLine ( );
+			ImGui::RadioButton ( "Large", &g_PathTool.iGateChoice, 2 ); ImGui::SameLine ( );
+			ImGui::RadioButton ( "Random##gate", &g_PathTool.iGateChoice, 3 );
+		}
+		ImGui::Checkbox ( "Next point is a gate", &g_PathTool.bNextIsGate );
+		if ( g_PathTool.points.size() > 0 && ImGui::Button ( "Gate on last point on/off" ) )
+		{
+			g_PathTool.points.back().gate = g_PathTool.points.back().gate ? 0 : g_PathTool.iGateChoice;
+			bChanged = true;
+		}
+	}
+	bool bAuto = g_PathTool.fSpacing <= 0.0f;
+	if ( ImGui::Checkbox ( "Spacing = piece length", &bAuto ) )
+	{
+		g_PathTool.fSpacing = bAuto ? 0.0f : g_PathTool.fPieceLength;
+		bChanged = true;
+	}
+	ImGui::PushItemWidth ( 140 );
+	if ( !bAuto )
+	{
+		if ( ImGui::DragFloat ( "Spacing", &g_PathTool.fSpacing, 1.0f, 1.0f, 5000.0f, "%.0f" ) ) bChanged = true;
+		if ( g_PathTool.fSpacing < 1.0f ) g_PathTool.fSpacing = 1.0f;
+	}
+	if ( ImGui::DragFloat ( "Rotate pieces", &g_PathTool.fRotate, 1.0f, -360.0f, 360.0f, "%.0f deg" ) ) bChanged = true;
+	if ( g_PathTool.damaged.size() > 0 )
+	{
+		if ( ImGui::SliderInt ( "Damaged %", &g_PathTool.iDamageChance, 0, 100 ) ) bChanged = true;
+	}
+	if ( g_PathTool.corners.size() > 0 || g_PathTool.bends.size() > 0 )
+	{
+		if ( ImGui::SliderFloat ( "Corner angle", &g_PathTool.fCornerAngle, 5.0f, 175.0f, "%.0f deg" ) ) bChanged = true;
+		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Turns sharper than this get a 90 degree corner tile" );
+	}
+	ImGui::PopItemWidth ( );
+	if ( g_PathTool.corners.size() > 0 && g_PathTool.bends.size() > 0 )
+	{
+		ImGui::Text ( "Corners:" ); ImGui::SameLine ( );
+		if ( ImGui::RadioButton ( "Sharp", &g_PathTool.iCornerStyle, 1 ) ) bChanged = true; ImGui::SameLine ( );
+		if ( ImGui::RadioButton ( "Rounded", &g_PathTool.iCornerStyle, 2 ) ) bChanged = true; ImGui::SameLine ( );
+		if ( ImGui::RadioButton ( "Random##corner", &g_PathTool.iCornerStyle, 3 ) ) bChanged = true;
+	}
+	if ( ImGui::Checkbox ( "Flip facing", &g_PathTool.bFlip ) ) bChanged = true;
+	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Puts the front of the fence on the other side" );
+	if ( ImGui::Checkbox ( "Stretch pieces to fit", &g_PathTool.bStretch ) ) bChanged = true;
+	if ( ImGui::Checkbox ( "Smooth curve", &g_PathTool.bSmooth ) ) bChanged = true;
+	if ( ImGui::Checkbox ( "Tilt with slope", &g_PathTool.bFollowSlope ) ) bChanged = true;
+	if ( ImGui::Button ( "Re-roll random pieces" ) ) { g_PathTool.uSeed = (unsigned int)rand() + 1; bChanged = true; }
+	if ( bChanged ) pathtool_rebuild ( );
+	ImGui::Separator ( );
+	if ( ImGui::Button ( "Finish (Enter)" ) ) pathtool_finish ( );
+	ImGui::SameLine ( );
+	if ( ImGui::Button ( "Undo point (Bksp)" ) ) pathtool_removelastpoint ( );
+	ImGui::SameLine ( );
+	if ( ImGui::Button ( "Cancel (Esc)" ) ) pathtool_cancel ( );
+	ImGui::Separator ( );
+	ImGui::PopID ( );
+}
+
+// called every editor frame (inside the ImGui frame): keys and ending the tool
+static void pathtool_update ( void )
+{
+	if ( g_PathTool.bActive == false ) return;
+	if ( t.inputsys.mclick == 0 && !ImGui::IsMouseDown(0) ) g_PathTool.bAwaitMouseRelease = false;
+
+	bool bTyping = ImGui::GetIO().WantTextInput;
+	if ( !bTyping && ImGui::IsKeyPressed ( 27 ) ) // ESC = cancel the path being drawn
+	{
+		pathtool_cancel ( );
+		return;
+	}
+
+	// cursor no longer holds the segment: keep what was drawn and stop
+	if ( t.gridentity == g_PathTool.iSegmentEntID ) g_PathTool.bCursorSeen = true;
+	if ( g_PathTool.bCursorSeen && t.gridentity != g_PathTool.iSegmentEntID )
+	{
+		pathtool_finish ( );
+		pathtool_deactivate ( );
+		return;
+	}
+	if ( g_PathTool.bCursorSeen == false ) return;
+
+	if ( !bTyping && ImGui::IsKeyPressed ( 13 ) ) pathtool_finish ( ); // ENTER = finish
+	if ( !bTyping && ImGui::IsKeyPressed ( 8 ) ) pathtool_removelastpoint ( ); // BACKSPACE = remove last point
+
+	// Object Tools closed: show the panel in its own window
+	if ( ImGui::GetFrameCount() - g_PathTool.iPanelDrawnFrame > 2 )
+	{
+		ImGui::SetNextWindowPos ( ImGui::GetMainViewport()->Pos + ImVec2(ImGui::GetMainViewport()->Size.x - 360, 140), ImGuiCond_FirstUseEver );
+		ImGui::Begin ( "Path Tool##PathToolPanel", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking );
+		pathtool_drawpanel ( );
+		ImGui::End ( );
+		g_PathTool.iPanelDrawnFrame = -10; // keep using this window until Object Tools draws the panel again
+	}
+}
 float fLastRubberBandX1 = 0.0f;
 float fLastRubberBandX2 = 0.0f;
 float fLastRubberBandY1 = 0.0f;
@@ -2707,6 +3543,9 @@ void mapeditorexecutable_loop(void)
 				bFullScreenBackbuffer = false;
 			}
 		}
+
+		// PATH TOOL: keys, panel and auto-finish while drawing a path
+		pathtool_update ( );
 
 		//#################
 		//#### Toolbar ####
@@ -6165,6 +7004,9 @@ void mapeditorexecutable_loop(void)
 				bool bDuplicate = false;
 				bool bChildWindowOpen = false;
 				bool bClickedTheLockUnlockButton = false;
+
+				// PATH TOOL: path settings at the top of Object Tools while drawing a path
+				pathtool_drawpanel ( );
 
 				if (iActiveObj > 0)
 				{
@@ -16616,7 +17458,7 @@ void imgui_input_getcontrols(void)
 
 		if ((t.grideditselect == 4 && t.gridentityinzoomview>0) || t.grideditselect == 5)
 		{
-			if (t.inputsys.k_s == "g" && t.inputsys.keypress == 0)
+			if (t.inputsys.k_s == "g" && t.inputsys.keypress == 0 && pathtool_isdrawing() == false) // PATH TOOL: G marks gates
 			{
 				t.inputsys.keypress = 1; 
 				t.gridentitygridlock = t.gridentitygridlock + 1;
@@ -17189,7 +18031,7 @@ void input_getcontrols ( void )
 
 		if ( (t.grideditselect == 4 && t.gridentityinzoomview>0) || t.grideditselect == 5 ) 
 		{
-			if (  t.inputsys.k_s == "g" && t.inputsys.keypress == 0 )
+			if (  t.inputsys.k_s == "g" && t.inputsys.keypress == 0 && pathtool_isdrawing() == false ) // PATH TOOL: G marks gates
 			{
 				t.inputsys.keypress=1; 
 				t.gridentitygridlock=t.gridentitygridlock+1;
@@ -18926,6 +19768,9 @@ void editor_constructionselection ( void )
 #ifdef OPTICK_ENABLE
 	OPTICK_EVENT();
 #endif
+
+	// PATH TOOL: swap a path FPE for its segment piece and start drawing
+	if ( t.inputsys.constructselection > 0 ) pathtool_resolveconstructselection ( );
 
 	if ( t.inputsys.constructselection>0 )
 	{
@@ -22894,6 +23739,9 @@ void gridedit_mapediting ( void )
 						}
 
 					} //WICKED (!bPlaceEntity)
+
+					// PATH TOOL: a click adds a control point instead of placing the piece
+					if ( bPlaceEntity && t.gridentity != 0 && pathtool_handleclick ( ) ) bPlaceEntity = false;
 
 					//  extract entity (RMB) or place entity (LMB)
 					if (bPlaceEntity)

@@ -2040,6 +2040,24 @@ void entity_loaddata ( void )
 		t.entityprofile[t.entid].BackBufferRotateY = -1.0f;
 		t.entityprofile[t.entid].iThumbnailAnimset = -1.0f;
 		t.entityprofile[t.entid].keywords_s = "";
+		t.entityprofile[t.entid].pathsegment_s = "";
+		t.entityprofile[t.entid].pathdamaged_s = "";
+		t.entityprofile[t.entid].pathcorner_s = "";
+		t.entityprofile[t.entid].pathend_s = "";
+		t.entityprofile[t.entid].pathgate_s = "";
+		t.entityprofile[t.entid].pathgatelarge_s = "";
+		t.entityprofile[t.entid].pathbend_s = "";
+		t.entityprofile[t.entid].pathstretch = 1;
+		t.entityprofile[t.entid].pathcornerinv_s = "";
+		t.entityprofile[t.entid].pathbendinv_s = "";
+		t.entityprofile[t.entid].pathendinv_s = "";
+		t.entityprofile[t.entid].pathflip = 0;
+		t.entityprofile[t.entid].pathdamagechance = 15;
+		t.entityprofile[t.entid].pathcornerangle = 45.0f;
+		t.entityprofile[t.entid].pathspacing = 0.0f;
+		t.entityprofile[t.entid].pathrotate = 0.0f;
+		t.entityprofile[t.entid].pathsmooth = 1;
+		t.entityprofile[t.entid].pathfollowslope = 0;
 		
 		t.entityprofile[t.entid].effect_s = ""; //bIsDecal , needed reset.
 
@@ -2843,6 +2861,48 @@ void entity_loaddata ( void )
 
 					cmpStrConst( t_field_s, "ischaracter" );
 					if (  matched  )  t.entityprofile[t.entid].ischaracter = t.value1;
+					// PATH TOOL: 'pathsegment = piece.fpe' turns this FPE into a path tool. Each piece list
+					// (pathsegment, pathdamaged, pathcorner, pathend, pathgate) can have several lines, one is
+					// picked at random per piece. Paths are relative to this FPE's folder, or to entitybank.
+					{
+						cstr* pPathList = NULL;
+						cmpStrConst( t_field_s, "pathsegment" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathsegment_s;
+						cmpStrConst( t_field_s, "pathdamaged" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathdamaged_s;
+						cmpStrConst( t_field_s, "pathcorner" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathcorner_s;
+						cmpStrConst( t_field_s, "pathend" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathend_s;
+						cmpStrConst( t_field_s, "pathgate" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathgate_s;
+						cmpStrConst( t_field_s, "pathgatelarge" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathgatelarge_s;
+						cmpStrConst( t_field_s, "pathbend" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathbend_s;
+						cmpStrConst( t_field_s, "pathcornerinv" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathcornerinv_s;
+						cmpStrConst( t_field_s, "pathbendinv" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathbendinv_s;
+						cmpStrConst( t_field_s, "pathendinv" ); if ( matched ) pPathList = &t.entityprofile[t.entid].pathendinv_s;
+						if ( pPathList && Len(t.value_s.Get()) > 0 )
+						{
+							cstr sPiece = t.value_s;
+							cstr sLocalPiece = t.entpath_s + sPiece;
+							cstr sLocalCheck = cstr("entitybank\\") + sLocalPiece;
+							if ( FileExist ( sLocalCheck.Get() ) == 1 ) sPiece = sLocalPiece;
+							if ( Len(pPathList->Get()) > 0 ) *pPathList = *pPathList + cstr("|") + sPiece;
+							else *pPathList = sPiece;
+						}
+					}
+					cmpStrConst( t_field_s, "pathdamagechance" );
+					if ( matched ) t.entityprofile[t.entid].pathdamagechance = t.value1;
+					cmpStrConst( t_field_s, "pathflip" );
+					if ( matched ) t.entityprofile[t.entid].pathflip = t.value1;
+					cmpStrConst( t_field_s, "pathstretch" );
+					if ( matched ) t.entityprofile[t.entid].pathstretch = t.value1;
+					cmpStrConst( t_field_s, "pathcornerangle" );
+					if ( matched ) t.entityprofile[t.entid].pathcornerangle = t.value1_f;
+					cmpStrConst( t_field_s, "pathspacing" );
+					if ( matched ) t.entityprofile[t.entid].pathspacing = t.value1_f;
+					cmpStrConst( t_field_s, "pathrotate" );
+					if ( matched ) t.entityprofile[t.entid].pathrotate = t.value1_f;
+					cmpStrConst( t_field_s, "pathsmooth" );
+					if ( matched ) t.entityprofile[t.entid].pathsmooth = t.value1;
+					cmpStrConst( t_field_s, "pathfollowslope" );
+					if ( matched ) t.entityprofile[t.entid].pathfollowslope = t.value1;
+
 					cmpStrConst( t_field_s, "isspinetracker" );
 					if (  matched  )  t.entityprofile[t.entid].isspinetracker = t.value1;
 					
