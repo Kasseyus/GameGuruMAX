@@ -2062,6 +2062,8 @@ void entity_loaddata ( void )
 		t.entityprofile[t.entid].tilerotate = 0.0f;
 		t.entityprofile[t.entid].tiledoubledooroffset = 0.0f;
 		t.entityprofile[t.entid].tilecornerreplaces = 0;
+		t.entityprofile[t.entid].tileroof_s = "";
+		t.entityprofile[t.entid].tilerise = 100.0f;
 		
 		t.entityprofile[t.entid].effect_s = ""; //bIsDecal , needed reset.
 
@@ -2921,6 +2923,17 @@ void entity_loaddata ( void )
 					if ( matched ) t.entityprofile[t.entid].tilerotate = t.value1_f;
 					cmpStrConst( t_field_s, "tiledoubledooroffset" );
 					if ( matched ) t.entityprofile[t.entid].tiledoubledooroffset = t.value1_f;
+					// TILE STITCHER roofs: tileroof<slope|hip|valley|ridge|ridgeend|ridgecorner|ridget|ridgex|peak>[eave]<inner|outer>
+					if ( strncmp ( t_field_s, "tileroof", 8 ) == 0 && Len(t.value_s.Get()) > 0 )
+					{
+						cstr sPiece = t.value_s;
+						cstr sLocalPiece = t.entpath_s + sPiece;
+						cstr sLocalCheck = cstr("entitybank\\") + sLocalPiece;
+						if ( FileExist ( sLocalCheck.Get() ) == 1 ) sPiece = sLocalPiece;
+						t.entityprofile[t.entid].tileroof_s = t.entityprofile[t.entid].tileroof_s + cstr(t_field_s) + cstr("=") + sPiece + cstr(";");
+					}
+					cmpStrConst( t_field_s, "tilerise" );
+					if ( matched && t.value1_f > 0.0f ) t.entityprofile[t.entid].tilerise = t.value1_f;
 					cmpStrConst( t_field_s, "tilecornerreplaces" );
 					if ( matched ) t.entityprofile[t.entid].tilecornerreplaces = t.value1;
 

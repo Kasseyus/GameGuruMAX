@@ -5945,6 +5945,8 @@ struct entityprofiletype
 	float tilerotate; // TILE STITCHER: extra yaw (degrees) for every piece
 	float tiledoubledooroffset; // TILE STITCHER: moves double door pieces along the wall
 	int tilecornerreplaces; // TILE STITCHER: 1 = outer corners are L pieces that replace both walls
+	cstr tileroof_s; // TILE STITCHER: every 'tileroofXXX = piece.fpe' line as 'tileroofxxx=path;'
+	float tilerise; // TILE STITCHER: height of one roof ring
 	bool bIsDecal;
 	bool bDecalInit;
 	int iDecalRows;
@@ -5998,6 +6000,8 @@ struct entityprofiletype
 		 tilerotate = 0.0f;
 		 tiledoubledooroffset = 0.0f;
 		 tilecornerreplaces = 0;
+		 tileroof_s = "";
+		 tilerise = 100.0f;
 		 bIsDecal = false;
 		 iDecalRows = 0;
 		 iDecalColumns = 0;
