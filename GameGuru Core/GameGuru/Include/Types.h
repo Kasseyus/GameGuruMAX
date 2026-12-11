@@ -5932,8 +5932,18 @@ struct entityprofiletype
 	cstr tilecornerouter_s; // TILE STITCHER: outside corner FPEs, at the corners of the painted shape (convex)
 	cstr tilebendinner_s; // TILE STITCHER: inside corner FPEs, at the bends of L shapes (concave)
 	cstr tilebendouter_s; // TILE STITCHER: outside corner FPEs, at the bends of L shapes (concave)
+	cstr tiledoorinner_s; // TILE STITCHER: inside wall FPEs with a door opening
+	cstr tiledoorouter_s; // TILE STITCHER: outside wall FPEs with a door opening
+	cstr tiledoorinsert_s; // TILE STITCHER: the door itself, placed in the opening
+	cstr tilewindowinner_s; // TILE STITCHER: inside wall FPEs with a window opening
+	cstr tilewindowouter_s; // TILE STITCHER: outside wall FPEs with a window opening
+	cstr tilewindowinsert_s; // TILE STITCHER: the window itself, placed in the opening
+	cstr tiledoubledoorinner_s; // TILE STITCHER: inside skin of a two-tile door (pivot where the two cells meet)
+	cstr tiledoubledoorouter_s; // TILE STITCHER: outside skin of a two-tile door
+	cstr tiledoubledoorinsert_s; // TILE STITCHER: the double door itself
 	float tilesize; // TILE STITCHER: width of one grid cell
 	float tilerotate; // TILE STITCHER: extra yaw (degrees) for every piece
+	float tiledoubledooroffset; // TILE STITCHER: moves double door pieces along the wall
 	int tilecornerreplaces; // TILE STITCHER: 1 = outer corners are L pieces that replace both walls
 	bool bIsDecal;
 	bool bDecalInit;
@@ -5975,8 +5985,18 @@ struct entityprofiletype
 		 tilecornerouter_s = "";
 		 tilebendinner_s = "";
 		 tilebendouter_s = "";
+		 tiledoorinner_s = "";
+		 tiledoorouter_s = "";
+		 tiledoorinsert_s = "";
+		 tilewindowinner_s = "";
+		 tilewindowouter_s = "";
+		 tilewindowinsert_s = "";
+		 tiledoubledoorinner_s = "";
+		 tiledoubledoorouter_s = "";
+		 tiledoubledoorinsert_s = "";
 		 tilesize = 100.0f;
 		 tilerotate = 0.0f;
+		 tiledoubledooroffset = 0.0f;
 		 tilecornerreplaces = 0;
 		 bIsDecal = false;
 		 iDecalRows = 0;

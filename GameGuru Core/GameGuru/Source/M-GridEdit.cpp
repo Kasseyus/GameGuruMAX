@@ -401,6 +401,11 @@ bool randompool_isfpepoolfile ( const char* pFPEFile )
 // them by 0/90/180/270 degrees. Kit lines: tilefloor, tilewallinner, tilewallouter, tilefoundation,
 // tilecornerinner, tilecornerouter, tilebendinner, tilebendouter, tilesize, tilerotate (extra yaw),
 // tilecornerreplaces (1 = corners are L pieces that replace both walls of their skin).
+// Doors & windows mode: click a wall to swap it for tiledoorinner/tiledoorouter (+ tiledoorinsert, the
+// door itself) or tilewindowinner/tilewindowouter (+ tilewindowinsert), same pivot and facing as walls.
+// A double door (tiledoubledoorinner/outer/insert) takes two walls side by side; its pivot is the centre of
+// the first cell like every other piece, and it runs along +X (east) into the second cell.
+// tiledoubledooroffset moves it along the wall (towards the second cell) if the kit pivot differs.
 // The pieces are ordinary entities, so save, load and export are unchanged.
 // Enter = finish (one undo step), Esc = cancel.
 //
@@ -424,7 +429,7 @@ struct tilestitchtype
 	bool bHasFloorHeight = false;
 	float fFloorY = 0.0f;
 	float fHeightOffset = 0.0f;
-	int iMode = 1; // 1 = brush, 2 = rectangle
+	int iMode = 1; // 1 = brush, 2 = rectangle, 3 = doors & windows
 	bool bEraseMode = false;
 	bool bStroke = false;
 	bool bStrokeErase = false;
@@ -435,6 +440,15 @@ struct tilestitchtype
 	unsigned int uSeed = 1;
 	int iPanelDrawnFrame = -10;
 	std::vector<int> floors, wallsinner, wallsouter, foundations, cornersinner, cornersouter, bendsinner, bendsouter;
+	std::vector<int> doorsinner, doorsouter, doorinserts, windowsinner, windowsouter, windowinserts;
+	std::vector<int> doubledoorsinner, doubledoorsouter, doubledoorinserts;
+	int iEdgeChoice = 1; // doors & windows mode: 1 = door, 2 = window, 3 = double door
+	int iLastPaintMode = 1; // brush or rectangle, used again when Wall is picked
+	float fDoubleOffset = 0.0f; // kit 'tiledoubledooroffset': double door pieces moved along the wall
+	bool bRayValid = false;
+	float fRayX = 0.0f, fRayY = 0.0f, fRayZ = 0.0f; // terrain point under the mouse (camera to here = mouse ray)
+	float fHoverPX = 0.0f, fHoverPZ = 0.0f; // point under the mouse on the floor plane
+	std::map<std::pair<long long,int>, int> edges; // open side (cell, side) -> 1 = door, 2 = window, 3 = double door (holds the pieces), 4 = its second half
 	std::set<long long> cells;
 	std::map<long long, std::vector<tileplacedtype>> placed;
 };
@@ -449,6 +463,11 @@ bool tilestitch_isdrawing ( void )
 {
 	return g_TileStitch.bActive && g_TileStitch.bCursorSeen && t.gridentity == g_TileStitch.iCursorEntID;
 }
+
+static bool tilestitch_hasdoors ( void ) { return g_TileStitch.doorsinner.size() + g_TileStitch.doorsouter.size() + g_TileStitch.doorinserts.size() > 0; }
+static bool tilestitch_haswindows ( void ) { return g_TileStitch.windowsinner.size() + g_TileStitch.windowsouter.size() + g_TileStitch.windowinserts.size() > 0; }
+static bool tilestitch_hasdoubledoors ( void ) { return g_TileStitch.doubledoorsinner.size() + g_TileStitch.doubledoorsouter.size() + g_TileStitch.doubledoorinserts.size() > 0; }
+static bool tilestitch_hasopenings ( void ) { return tilestitch_hasdoors() || tilestitch_haswindows() || tilestitch_hasdoubledoors(); }
 
 static int tilestitch_loadentity ( const char* pFile )
 {
@@ -623,6 +642,28 @@ static void tilestitch_clearcell ( long long key )
 static const int g_iTileSideDX[4] = { 0, 1, 0, -1 };
 static const int g_iTileSideDZ[4] = { 1, 0, -1, 0 };
 
+// a double door on side s of cell x,z (edge 3) also takes side s of the next cell along the wall (edge 4),
+// in the direction of side s+1
+static void tilestitch_clearedge ( long long key, int s, std::set<long long>* pDirty )
+{
+	auto it = g_TileStitch.edges.find ( std::make_pair ( key, s ) );
+	if ( it == g_TileStitch.edges.end() ) return;
+	int v = it->second;
+	g_TileStitch.edges.erase ( it );
+	if ( pDirty ) pDirty->insert ( key );
+	if ( v == 3 || v == 4 )
+	{
+		int a = ( s + 1 ) % 4, iSign = v == 3 ? 1 : -1;
+		long long other = tilestitch_key ( tilestitch_keyx ( key ) + g_iTileSideDX[a] * iSign, tilestitch_keyz ( key ) + g_iTileSideDZ[a] * iSign );
+		auto it2 = g_TileStitch.edges.find ( std::make_pair ( other, s ) );
+		if ( it2 != g_TileStitch.edges.end() && it2->second == ( v == 3 ? 4 : 3 ) )
+		{
+			g_TileStitch.edges.erase ( it2 );
+			if ( pDirty ) pDirty->insert ( other );
+		}
+	}
+}
+
 // (re)place the pieces of one cell from its neighbours (cursor settings must be stored by the caller)
 static void tilestitch_buildcell ( int x, int z )
 {
@@ -653,9 +694,41 @@ static void tilestitch_buildcell ( int x, int z )
 		if ( bOpen[s] == false ) continue;
 		bool bAtCorner = bOuter[s] || bOuter[(s + 3) % 4]; // an L corner holds this wall
 		float fYaw = s * 90.0f;
+		tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.foundations, x, z, 30 + s ), cx, cy, cz, fYaw );
+		// a door or window on this side swaps both wall skins and adds the door/window itself
+		int iEdge = 0;
+		auto itEdge = g_TileStitch.edges.find ( std::make_pair ( key, s ) );
+		if ( itEdge != g_TileStitch.edges.end() ) iEdge = itEdge->second;
+		if ( iEdge == 1 || iEdge == 2 )
+		{
+			const std::vector<int>& in = iEdge == 1 ? g_TileStitch.doorsinner : g_TileStitch.windowsinner;
+			const std::vector<int>& ou = iEdge == 1 ? g_TileStitch.doorsouter : g_TileStitch.windowsouter;
+			const std::vector<int>& ins = iEdge == 1 ? g_TileStitch.doorinserts : g_TileStitch.windowinserts;
+			unsigned int uSlot = 100 + iEdge * 10 + s;
+			// a skin with no opening piece keeps its plain wall
+			tilestitch_addpiece ( out, in.size() ? tilestitch_pick ( in, x, z, uSlot ) : tilestitch_pick ( g_TileStitch.wallsinner, x, z, 10 + s ), cx, cy, cz, fYaw );
+			tilestitch_addpiece ( out, ou.size() ? tilestitch_pick ( ou, x, z, uSlot + 1000 ) : tilestitch_pick ( g_TileStitch.wallsouter, x, z, 20 + s ), cx, cy, cz, fYaw );
+			tilestitch_addpiece ( out, tilestitch_pick ( ins, x, z, uSlot + 2000 ), cx, cy, cz, fYaw );
+			continue;
+		}
+		if ( iEdge == 4 ) continue; // second half of a double door: its pieces belong to the cell beside it
+		if ( iEdge == 3 )
+		{
+			int a = ( s + 1 ) % 4;
+			float fAlong = g_TileStitch.fDoubleOffset;
+			float mx = cx + g_iTileSideDX[a] * fAlong, mz = cz + g_iTileSideDZ[a] * fAlong;
+			float px = cx + g_iTileSideDX[a] * fSize, pz = cz + g_iTileSideDZ[a] * fSize;
+			unsigned int uSlot = 140 + s;
+			// a skin with no double door piece keeps plain walls on both cells
+			if ( g_TileStitch.doubledoorsinner.size() ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.doubledoorsinner, x, z, uSlot ), mx, cy, mz, fYaw );
+			else { tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsinner, x, z, 10 + s ), cx, cy, cz, fYaw ); tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsinner, x + g_iTileSideDX[a], z + g_iTileSideDZ[a], 10 + s ), px, cy, pz, fYaw ); }
+			if ( g_TileStitch.doubledoorsouter.size() ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.doubledoorsouter, x, z, uSlot + 1000 ), mx, cy, mz, fYaw );
+			else { tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsouter, x, z, 20 + s ), cx, cy, cz, fYaw ); tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsouter, x + g_iTileSideDX[a], z + g_iTileSideDZ[a], 20 + s ), px, cy, pz, fYaw ); }
+			tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.doubledoorinserts, x, z, uSlot + 2000 ), mx, cy, mz, fYaw );
+			continue;
+		}
 		if ( !( bReplaceInner && bAtCorner ) ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsinner, x, z, 10 + s ), cx, cy, cz, fYaw );
 		if ( !( bReplaceOuter && bAtCorner ) ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsouter, x, z, 20 + s ), cx, cy, cz, fYaw );
-		tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.foundations, x, z, 30 + s ), cx, cy, cz, fYaw );
 	}
 	for ( int v = 0; v < 4; v++ )
 	{
@@ -706,10 +779,14 @@ static void tilestitch_setcell ( int x, int z, bool bFill, std::set<long long>& 
 			g_TileStitch.bHasFloorHeight = true;
 		}
 		g_TileStitch.cells.insert ( key );
+		// neighbour sides facing this cell are no longer open: drop their doors/windows
+		for ( int s = 0; s < 4; s++ )
+			tilestitch_clearedge ( tilestitch_key ( x + g_iTileSideDX[s], z + g_iTileSideDZ[s] ), (s + 2) % 4, &dirty );
 	}
 	else
 	{
 		g_TileStitch.cells.erase ( key );
+		for ( int s = 0; s < 4; s++ ) tilestitch_clearedge ( key, s, &dirty );
 	}
 	for ( int dz = -1; dz <= 1; dz++ )
 		for ( int dx = -1; dx <= 1; dx++ )
@@ -755,7 +832,10 @@ static void tilestitch_applystroke ( int x, int z )
 static bool tilestitch_pickcell ( int* pX, int* pZ )
 {
 	float px, py, pz;
+	g_TileStitch.bRayValid = false;
 	if ( WickedCall_GetPick ( &px, &py, &pz, NULL, NULL, NULL, NULL, GGRENDERLAYERS_TERRAIN ) == false ) return false;
+	g_TileStitch.bRayValid = true;
+	g_TileStitch.fRayX = px; g_TileStitch.fRayY = py; g_TileStitch.fRayZ = pz;
 	if ( g_TileStitch.bHasFloorHeight )
 	{
 		float camx = CameraPositionX(), camy = CameraPositionY(), camz = CameraPositionZ();
@@ -774,7 +854,120 @@ static bool tilestitch_pickcell ( int* pX, int* pZ )
 	float fSize = g_TileStitch.fTileSize;
 	*pX = (int)floor ( px / fSize );
 	*pZ = (int)floor ( pz / fSize );
+	g_TileStitch.fHoverPX = px;
+	g_TileStitch.fHoverPZ = pz;
 	return true;
+}
+
+// open side nearest the point under the mouse: the side of a painted cell, or of the painted cell
+// across the nearest side of an empty one; returns false if there is no wall there
+static bool tilestitch_pickedge ( int* pX, int* pZ, int* pSide )
+{
+	if ( g_TileStitch.bHoverValid == false ) return false;
+	float fSize = g_TileStitch.fTileSize;
+	// first: the wall face the mouse ray hits (walls are one tile high above the floor), nearest to the camera
+	if ( g_TileStitch.bRayValid && g_TileStitch.bHasFloorHeight )
+	{
+		float ox = CameraPositionX(), oy = CameraPositionY(), oz = CameraPositionZ();
+		float dx = g_TileStitch.fRayX - ox, dy = g_TileStitch.fRayY - oy, dz = g_TileStitch.fRayZ - oz;
+		float y0 = tilestitch_floory ( ), y1 = y0 + fSize;
+		float fBest = 1e30f;
+		bool bFound = false;
+		for ( auto it = g_TileStitch.cells.begin(); it != g_TileStitch.cells.end(); ++it )
+		{
+			int cx = tilestitch_keyx ( *it ), cz = tilestitch_keyz ( *it );
+			for ( int s = 0; s < 4; s++ )
+			{
+				if ( tilestitch_has ( cx + g_iTileSideDX[s], cz + g_iTileSideDZ[s] ) ) continue;
+				float tt, hx, hz;
+				if ( g_iTileSideDX[s] != 0 )
+				{
+					if ( fabs ( dx ) < 0.0001f ) continue;
+					float fPlane = ( cx + 0.5f + 0.5f * g_iTileSideDX[s] ) * fSize;
+					tt = ( fPlane - ox ) / dx;
+					hx = fPlane; hz = oz + dz * tt;
+					if ( hz < cz * fSize || hz > ( cz + 1 ) * fSize ) continue;
+				}
+				else
+				{
+					if ( fabs ( dz ) < 0.0001f ) continue;
+					float fPlane = ( cz + 0.5f + 0.5f * g_iTileSideDZ[s] ) * fSize;
+					tt = ( fPlane - oz ) / dz;
+					hz = fPlane; hx = ox + dx * tt;
+					if ( hx < cx * fSize || hx > ( cx + 1 ) * fSize ) continue;
+				}
+				if ( tt <= 0.0f || tt >= fBest ) continue;
+				float hy = oy + dy * tt;
+				if ( hy < y0 || hy > y1 ) continue;
+				fBest = tt;
+				*pX = cx; *pZ = cz; *pSide = s;
+				g_TileStitch.fHoverPX = hx; g_TileStitch.fHoverPZ = hz;
+				bFound = true;
+			}
+		}
+		if ( bFound ) return true;
+	}
+	// else: the side nearest the floor point under the mouse
+	int x = g_TileStitch.iHoverX, z = g_TileStitch.iHoverZ;
+	float fx = g_TileStitch.fHoverPX / fSize - x, fz = g_TileStitch.fHoverPZ / fSize - z;
+	float fDist[4] = { 1.0f - fz, 1.0f - fx, fz, fx }; // N, E, S, W
+	int s = 0;
+	for ( int i = 1; i < 4; i++ ) if ( fDist[i] < fDist[s] ) s = i;
+	int nx = x + g_iTileSideDX[s], nz = z + g_iTileSideDZ[s];
+	if ( tilestitch_has ( x, z ) )
+	{
+		if ( tilestitch_has ( nx, nz ) ) return false;
+		*pX = x; *pZ = z; *pSide = s;
+		return true;
+	}
+	if ( tilestitch_has ( nx, nz ) == false ) return false;
+	*pX = nx; *pZ = nz; *pSide = (s + 2) % 4;
+	return true;
+}
+
+// the cell holding a double door on wall ex,ez,es: the door already there, else the pair on the side of
+// the wall the mouse is nearer to, else the other pair; false if neither neighbour along the wall has a wall
+static bool tilestitch_wallopen ( int x, int z, int s ) { return tilestitch_has ( x, z ) && !tilestitch_has ( x + g_iTileSideDX[s], z + g_iTileSideDZ[s] ); }
+static bool tilestitch_pickdouble ( int ex, int ez, int es, int* pAX, int* pAZ )
+{
+	int a = ( es + 1 ) % 4;
+	auto it = g_TileStitch.edges.find ( std::make_pair ( tilestitch_key ( ex, ez ), es ) );
+	if ( it != g_TileStitch.edges.end() && it->second == 3 ) { *pAX = ex; *pAZ = ez; return true; }
+	if ( it != g_TileStitch.edges.end() && it->second == 4 ) { *pAX = ex - g_iTileSideDX[a]; *pAZ = ez - g_iTileSideDZ[a]; return true; }
+	float fSize = g_TileStitch.fTileSize;
+	float fAlong = ( g_TileStitch.fHoverPX / fSize - ( ex + 0.5f ) ) * g_iTileSideDX[a] + ( g_TileStitch.fHoverPZ / fSize - ( ez + 0.5f ) ) * g_iTileSideDZ[a];
+	int iFirst = fAlong >= 0.0f ? 0 : 1;
+	for ( int i = 0; i < 2; i++ )
+	{
+		int iBack = ( i == 0 ) ? iFirst : 1 - iFirst; // 0 = this cell holds it, 1 = the cell before it does
+		int ax = ex - g_iTileSideDX[a] * iBack, az = ez - g_iTileSideDZ[a] * iBack;
+		if ( tilestitch_wallopen ( ax, az, es ) && tilestitch_wallopen ( ax + g_iTileSideDX[a], az + g_iTileSideDZ[a], es ) )
+		{
+			*pAX = ax; *pAZ = az;
+			return true;
+		}
+	}
+	return false;
+}
+
+// outline a cell side in the 3D view (bottom at floor height, top one tile size up)
+static void tilestitch_drawedge ( int x, int z, int s, ImU32 col )
+{
+	extern ImVec2 Convert3DTo2D ( float x, float y, float z );
+	float fSize = g_TileStitch.fTileSize;
+	float cx = ( x + 0.5f ) * fSize, cz = ( z + 0.5f ) * fSize;
+	// side s runs between corner s-1 and corner s (corner v is between side v and v+1)
+	int s1 = (s + 1) % 4, s3 = (s + 3) % 4;
+	float h = fSize * 0.5f;
+	float ax = cx + ( g_iTileSideDX[s] + g_iTileSideDX[s3] ) * h, az = cz + ( g_iTileSideDZ[s] + g_iTileSideDZ[s3] ) * h;
+	float bx = cx + ( g_iTileSideDX[s] + g_iTileSideDX[s1] ) * h, bz = cz + ( g_iTileSideDZ[s] + g_iTileSideDZ[s1] ) * h;
+	float y0 = g_TileStitch.bHasFloorHeight ? tilestitch_floory ( ) : BT_GetGroundHeight ( t.terrain.TerrainID, cx, cz );
+	float y1 = y0 + fSize;
+	ImVec2 vOff = ImGui::GetMainViewport()->Pos;
+	ImVec2 p[4] = { Convert3DTo2D ( ax, y0, az ), Convert3DTo2D ( bx, y0, bz ), Convert3DTo2D ( bx, y1, bz ), Convert3DTo2D ( ax, y1, az ) };
+	for ( int i = 0; i < 4; i++ ) { if ( p[i].x < -99999.0f ) return; p[i] += vOff; }
+	ImDrawList* dl = ImGui::GetForegroundDrawList();
+	for ( int i = 0; i < 4; i++ ) dl->AddLine ( p[i], p[(i + 1) % 4], col, 3.0f );
 }
 
 // cursor shows the floor piece on the cell under the mouse
@@ -787,6 +980,7 @@ bool tilestitch_cursorpos ( float* pX, float* pY, float* pZ, float* pYaw )
 	if ( g_TileStitch.bHasFloorHeight ) *pY = tilestitch_floory ( );
 	else *pY = BT_GetGroundHeight ( t.terrain.TerrainID, *pX, *pZ ) + g_TileStitch.fHeightOffset;
 	*pYaw = g_TileStitch.iRotate * 90.0f + g_TileStitch.fRotateExtra;
+	if ( g_TileStitch.iMode == 3 ) *pY -= 100000.0f; // doors & windows: the wall outline replaces the cursor
 	return true;
 }
 
@@ -800,6 +994,7 @@ static int tilestitch_piececount ( void )
 static void tilestitch_resetlayout ( void )
 {
 	g_TileStitch.cells.clear();
+	g_TileStitch.edges.clear();
 	g_TileStitch.placed.clear();
 	g_TileStitch.bHasFloorHeight = false;
 	g_TileStitch.bStroke = false;
@@ -820,6 +1015,18 @@ static void tilestitch_finish ( void )
 	}
 	tilestitch_resetlayout ( );
 	g_TileStitch.uSeed = (unsigned int)rand() + 1;
+}
+
+// Finish button / Enter: keep the layout and take the kit off the cursor so normal editing can go on
+static void tilestitch_deactivate ( void );
+static void tilestitch_finishanddrop ( void )
+{
+	tilestitch_finish ( );
+	tilestitch_deactivate ( );
+	t.refreshgrideditcursor = 1;
+	t.gridentity = 0;
+	t.inputsys.constructselection = 0;
+	editor_refreshentitycursor ( );
 }
 
 static void tilestitch_cancel ( void )
@@ -864,12 +1071,26 @@ static void tilestitch_resolveconstructselection ( void )
 			tilestitch_loadlist ( t.entityprofile[iSel].tilecornerouter_s.Get(), g_TileStitch.cornersouter );
 			tilestitch_loadlist ( t.entityprofile[iSel].tilebendinner_s.Get(), g_TileStitch.bendsinner );
 			tilestitch_loadlist ( t.entityprofile[iSel].tilebendouter_s.Get(), g_TileStitch.bendsouter );
+			tilestitch_loadlist ( t.entityprofile[iSel].tiledoorinner_s.Get(), g_TileStitch.doorsinner );
+			tilestitch_loadlist ( t.entityprofile[iSel].tiledoorouter_s.Get(), g_TileStitch.doorsouter );
+			tilestitch_loadlist ( t.entityprofile[iSel].tiledoorinsert_s.Get(), g_TileStitch.doorinserts );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilewindowinner_s.Get(), g_TileStitch.windowsinner );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilewindowouter_s.Get(), g_TileStitch.windowsouter );
+			tilestitch_loadlist ( t.entityprofile[iSel].tilewindowinsert_s.Get(), g_TileStitch.windowinserts );
+			tilestitch_loadlist ( t.entityprofile[iSel].tiledoubledoorinner_s.Get(), g_TileStitch.doubledoorsinner );
+			tilestitch_loadlist ( t.entityprofile[iSel].tiledoubledoorouter_s.Get(), g_TileStitch.doubledoorsouter );
+			tilestitch_loadlist ( t.entityprofile[iSel].tiledoubledoorinsert_s.Get(), g_TileStitch.doubledoorinserts );
+			// the opening picked last may not be in this kit
+			bool bChoiceOK = ( g_TileStitch.iEdgeChoice == 1 && tilestitch_hasdoors() ) || ( g_TileStitch.iEdgeChoice == 2 && tilestitch_haswindows() ) || ( g_TileStitch.iEdgeChoice == 3 && tilestitch_hasdoubledoors() );
+			if ( bChoiceOK == false ) g_TileStitch.iEdgeChoice = tilestitch_hasdoors() ? 1 : ( tilestitch_hasdoubledoors() ? 3 : 2 );
+			if ( g_TileStitch.iMode == 3 && tilestitch_hasopenings() == false ) g_TileStitch.iMode = g_TileStitch.iLastPaintMode;
 			g_TileStitch.fTileSize = t.entityprofile[iSel].tilesize;
 			if ( g_TileStitch.fTileSize < 1.0f ) g_TileStitch.fTileSize = 100.0f;
 			float fRot = t.entityprofile[iSel].tilerotate;
 			g_TileStitch.iRotate = ( (int)floor ( fRot / 90.0f + 0.5f ) % 4 + 4 ) % 4;
 			g_TileStitch.fRotateExtra = fRot - (int)floor ( fRot / 90.0f + 0.5f ) * 90.0f;
 			g_TileStitch.bCornerReplaces = t.entityprofile[iSel].tilecornerreplaces != 0;
+			g_TileStitch.fDoubleOffset = t.entityprofile[iSel].tiledoubledooroffset;
 			g_TileStitch.fHeightOffset = 0.0f;
 			g_TileStitch.uSeed = (unsigned int)rand() + 1;
 			tilestitch_resetlayout ( );
@@ -887,6 +1108,42 @@ static bool tilestitch_handleclick ( void )
 	g_TileStitch.bAwaitMouseRelease = true;
 	int x, z;
 	if ( tilestitch_pickcell ( &x, &z ) == false ) return true;
+	if ( g_TileStitch.iMode == 3 )
+	{
+		// doors & windows: put the chosen opening on the wall under the mouse (same again = plain wall)
+		g_TileStitch.iHoverX = x; g_TileStitch.iHoverZ = z; g_TileStitch.bHoverValid = true;
+		int ex, ez, es;
+		if ( tilestitch_pickedge ( &ex, &ez, &es ) == false ) return true;
+		std::pair<long long,int> ek = std::make_pair ( tilestitch_key ( ex, ez ), es );
+		int iWant = ImGui::GetIO().KeyCtrl ? 0 : g_TileStitch.iEdgeChoice;
+		auto it = g_TileStitch.edges.find ( ek );
+		int iHave = it != g_TileStitch.edges.end() ? it->second : 0;
+		if ( iHave == 4 ) iHave = 3;
+		if ( iHave == iWant ) iWant = 0;
+		std::set<long long> dirty;
+		dirty.insert ( ek.first );
+		if ( iWant == 3 )
+		{
+			int ax, az;
+			if ( tilestitch_pickdouble ( ex, ez, es, &ax, &az ) )
+			{
+				int a = ( es + 1 ) % 4;
+				long long k1 = tilestitch_key ( ax, az ), k2 = tilestitch_key ( ax + g_iTileSideDX[a], az + g_iTileSideDZ[a] );
+				tilestitch_clearedge ( k1, es, &dirty );
+				tilestitch_clearedge ( k2, es, &dirty );
+				g_TileStitch.edges[std::make_pair ( k1, es )] = 3;
+				g_TileStitch.edges[std::make_pair ( k2, es )] = 4;
+				dirty.insert ( k1 ); dirty.insert ( k2 );
+			}
+		}
+		else
+		{
+			tilestitch_clearedge ( ek.first, es, &dirty );
+			if ( iWant != 0 ) g_TileStitch.edges[ek] = iWant;
+		}
+		tilestitch_builddirty ( dirty );
+		return true;
+	}
 	g_TileStitch.bStroke = true;
 	g_TileStitch.bStrokeErase = g_TileStitch.bEraseMode || ImGui::GetIO().KeyCtrl;
 	g_TileStitch.iStrokeStartX = x; g_TileStitch.iStrokeStartZ = z;
@@ -894,6 +1151,74 @@ static bool tilestitch_handleclick ( void )
 	g_TileStitch.strokesnapshot = g_TileStitch.cells;
 	tilestitch_applystroke ( x, z );
 	return true;
+}
+
+// a picture button for the panel: drawn icon with a label under it, yellow outline when selected,
+// dimmed when it does not apply to the current tool, greyed and not clickable when disabled
+static bool tilestitch_iconbutton ( const char* pID, const char* pLabel, int iIcon, bool bSelected, bool bLit, bool bEnabled )
+{
+	ImVec2 vText = ImGui::CalcTextSize ( pLabel );
+	float w = vText.x + 12.0f;
+	if ( w < 56.0f ) w = 56.0f;
+	float hIcon = 40.0f;
+	ImVec2 sz ( w, hIcon + vText.y + 6.0f );
+	ImVec2 p = ImGui::GetCursorScreenPos ( );
+	bool bPressed = ImGui::InvisibleButton ( pID, sz );
+	bool bHover = ImGui::IsItemHovered ( );
+	ImDrawList* dl = ImGui::GetWindowDrawList ( );
+	int a = bEnabled ? ( bLit ? 255 : 100 ) : 40;
+	dl->AddRectFilled ( p, ImVec2 ( p.x + sz.x, p.y + sz.y ), bHover && bEnabled ? IM_COL32(75, 75, 85, 255) : IM_COL32(45, 45, 52, 255), 4.0f );
+	ImVec2 c ( p.x + w * 0.5f, p.y + hIcon * 0.5f + 3.0f );
+	ImU32 colLine = IM_COL32(230, 230, 230, a);
+	ImU32 colWall = IM_COL32(176, 120, 84, a);
+	ImU32 colMortar = IM_COL32(60, 45, 35, a);
+	ImU32 colWood = IM_COL32(110, 72, 38, a);
+	ImU32 colGlass = IM_COL32(120, 180, 240, a);
+	ImVec2 w0 ( c.x - 16.0f, c.y - 12.0f ), w1 ( c.x + 16.0f, c.y + 12.0f );
+	if ( iIcon == 0 )
+	{
+		// brush: a dab of paint and a handle
+		dl->AddCircleFilled ( ImVec2 ( c.x - 5.0f, c.y + 5.0f ), 7.0f, colWall );
+		dl->AddLine ( ImVec2 ( c.x - 1.0f, c.y + 1.0f ), ImVec2 ( c.x + 12.0f, c.y - 12.0f ), colLine, 3.0f );
+	}
+	else if ( iIcon == 1 )
+	{
+		// rectangle: a block with a drag frame
+		dl->AddRectFilled ( ImVec2 ( w0.x + 3.0f, w0.y + 3.0f ), ImVec2 ( w1.x - 3.0f, w1.y - 3.0f ), colWall );
+		dl->AddRect ( w0, w1, colLine, 0.0f, 0, 1.5f );
+	}
+	else
+	{
+		// a brick wall, with a door, double door or window in it
+		dl->AddRectFilled ( w0, w1, colWall );
+		dl->AddLine ( ImVec2 ( w0.x, c.y ), ImVec2 ( w1.x, c.y ), colMortar, 1.0f );
+		dl->AddLine ( ImVec2 ( c.x, w0.y ), ImVec2 ( c.x, c.y ), colMortar, 1.0f );
+		dl->AddLine ( ImVec2 ( c.x - 8.0f, c.y ), ImVec2 ( c.x - 8.0f, w1.y ), colMortar, 1.0f );
+		dl->AddLine ( ImVec2 ( c.x + 8.0f, c.y ), ImVec2 ( c.x + 8.0f, w1.y ), colMortar, 1.0f );
+		if ( iIcon == 3 )
+		{
+			dl->AddRectFilled ( ImVec2 ( c.x - 5.0f, c.y - 6.0f ), ImVec2 ( c.x + 5.0f, w1.y ), colWood );
+			dl->AddRect ( ImVec2 ( c.x - 5.0f, c.y - 6.0f ), ImVec2 ( c.x + 5.0f, w1.y ), colLine );
+		}
+		if ( iIcon == 4 )
+		{
+			dl->AddRectFilled ( ImVec2 ( c.x - 10.0f, c.y - 6.0f ), ImVec2 ( c.x + 10.0f, w1.y ), colWood );
+			dl->AddRect ( ImVec2 ( c.x - 10.0f, c.y - 6.0f ), ImVec2 ( c.x + 10.0f, w1.y ), colLine );
+			dl->AddLine ( ImVec2 ( c.x, c.y - 6.0f ), ImVec2 ( c.x, w1.y ), colLine, 1.0f );
+		}
+		if ( iIcon == 5 )
+		{
+			dl->AddRectFilled ( ImVec2 ( c.x - 6.0f, c.y - 7.0f ), ImVec2 ( c.x + 6.0f, c.y + 5.0f ), colGlass );
+			dl->AddRect ( ImVec2 ( c.x - 6.0f, c.y - 7.0f ), ImVec2 ( c.x + 6.0f, c.y + 5.0f ), colLine );
+			dl->AddLine ( ImVec2 ( c.x, c.y - 7.0f ), ImVec2 ( c.x, c.y + 5.0f ), colLine, 1.0f );
+			dl->AddLine ( ImVec2 ( c.x - 6.0f, c.y - 1.0f ), ImVec2 ( c.x + 6.0f, c.y - 1.0f ), colLine, 1.0f );
+		}
+		dl->AddRect ( w0, w1, colLine );
+	}
+	ImU32 colText = bEnabled ? ( bLit ? IM_COL32(235, 235, 235, 255) : IM_COL32(150, 150, 150, 255) ) : IM_COL32(85, 85, 85, 255);
+	dl->AddText ( ImVec2 ( p.x + ( w - vText.x ) * 0.5f, p.y + hIcon + 2.0f ), colText, pLabel );
+	if ( bSelected ) dl->AddRect ( p, ImVec2 ( p.x + sz.x, p.y + sz.y ), IM_COL32(255, 210, 40, 255), 4.0f, 0, 2.5f );
+	return bPressed && bEnabled;
 }
 
 // the panel controls (drawn inside Object Tools, or in a floating window if that is closed)
@@ -907,19 +1232,60 @@ void tilestitch_drawpanel ( void )
 	ImGui::TextDisabled ( "Kit: %d floor, %d foundation", (int)g_TileStitch.floors.size(), (int)g_TileStitch.foundations.size() );
 	ImGui::TextDisabled ( "Inner: %d wall, %d corner, %d bend", (int)g_TileStitch.wallsinner.size(), (int)g_TileStitch.cornersinner.size(), (int)g_TileStitch.bendsinner.size() );
 	ImGui::TextDisabled ( "Outer: %d wall, %d corner, %d bend", (int)g_TileStitch.wallsouter.size(), (int)g_TileStitch.cornersouter.size(), (int)g_TileStitch.bendsouter.size() );
-	ImGui::TextDisabled ( "Click or drag on the terrain to paint." );
-	ImGui::TextDisabled ( "Hold Ctrl to erase." );
 	bool bChanged = false;
-	ImGui::Text ( "Draw:" ); ImGui::SameLine ( );
-	ImGui::RadioButton ( "Brush", &g_TileStitch.iMode, 1 ); ImGui::SameLine ( );
-	ImGui::RadioButton ( "Rectangle", &g_TileStitch.iMode, 2 );
-	ImGui::Checkbox ( "Erase", &g_TileStitch.bEraseMode );
+	bool bPaint = g_TileStitch.iMode != 3;
+	if ( bPaint ) g_TileStitch.iLastPaintMode = g_TileStitch.iMode;
+
+	// tools: how walls are painted
+	ImGui::Text ( "Tool" );
+	if ( tilestitch_iconbutton ( "##tsbrush", "Brush", 0, g_TileStitch.iMode == 1, true, true ) ) { g_TileStitch.iMode = 1; g_TileStitch.iLastPaintMode = 1; }
+	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Click or drag to paint rooms cell by cell" );
+	ImGui::SameLine ( );
+	if ( tilestitch_iconbutton ( "##tsrect", "Rectangle", 1, g_TileStitch.iMode == 2, true, true ) ) { g_TileStitch.iMode = 2; g_TileStitch.iLastPaintMode = 2; }
+	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Drag to paint a rectangular room" );
+
+	// pieces: Wall is painted with the tools above, the others are clicked onto walls
+	ImGui::Text ( "Piece" );
+	if ( tilestitch_iconbutton ( "##tswall", "Wall", 2, bPaint, bPaint, true ) ) g_TileStitch.iMode = g_TileStitch.iLastPaintMode;
+	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Paint rooms: floors, walls and corners" );
+	struct { const char* pID; const char* pLabel; const char* pTip; const char* pMissing; int iIcon; int iChoice; bool bHas; } openings[3] = {
+		{ "##tsdoor", "Door", "Click a wall to put a door in it", "This kit has no door pieces (tiledoorinner / tiledoorouter / tiledoorinsert)", 3, 1, tilestitch_hasdoors() },
+		{ "##tsdouble", "Double", "Double door: takes two walls side by side.\nThe half of the wall under the mouse picks the second wall.", "This kit has no double door pieces (tiledoubledoorinner / tiledoubledoorouter / tiledoubledoorinsert)", 4, 3, tilestitch_hasdoubledoors() },
+		{ "##tswindow", "Window", "Click a wall to put a window in it", "This kit has no window pieces (tilewindowinner / tilewindowouter / tilewindowinsert)", 5, 2, tilestitch_haswindows() },
+	};
+	for ( int i = 0; i < 3; i++ )
+	{
+		ImGui::SameLine ( );
+		bool bSel = !bPaint && g_TileStitch.iEdgeChoice == openings[i].iChoice;
+		if ( tilestitch_iconbutton ( openings[i].pID, openings[i].pLabel, openings[i].iIcon, bSel, !bPaint, openings[i].bHas ) )
+		{
+			g_TileStitch.iMode = 3;
+			g_TileStitch.iEdgeChoice = openings[i].iChoice;
+		}
+		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "%s", openings[i].bHas ? openings[i].pTip : openings[i].pMissing );
+	}
+
+	if ( bPaint )
+	{
+		ImGui::TextDisabled ( "Click or drag on the terrain to paint." );
+		ImGui::TextDisabled ( "Hold Ctrl to erase." );
+		ImGui::Checkbox ( "Erase", &g_TileStitch.bEraseMode );
+	}
+	else
+	{
+		ImGui::TextDisabled ( "Click a wall to place. Click it again" );
+		ImGui::TextDisabled ( "(or Ctrl+click) for a plain wall." );
+		if ( g_TileStitch.iEdgeChoice == 3 )
+		{
+			ImGui::PushItemWidth ( 140 );
+			if ( ImGui::DragFloat ( "Double door shift", &g_TileStitch.fDoubleOffset, 1.0f, -1000.0f, 1000.0f, "%.0f" ) ) bChanged = true;
+			if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Moves the double door pieces along the wall.\nTo keep it, add  tiledoubledooroffset = <value>  to the kit FPE" );
+			ImGui::PopItemWidth ( );
+		}
+	}
 	ImGui::PushItemWidth ( 140 );
 	if ( ImGui::DragFloat ( "Height offset", &g_TileStitch.fHeightOffset, 1.0f, -10000.0f, 10000.0f, "%.0f" ) ) bChanged = true;
 	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "The floor sits at the ground height of the first painted cell plus this" );
-	const char* pRotItems[] = { "0", "90", "180", "270" };
-	if ( ImGui::Combo ( "Turn kit (deg)", &g_TileStitch.iRotate, pRotItems, 4 ) ) bChanged = true;
-	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Use if the kit was exported with walls on another side than +Z" );
 	ImGui::PopItemWidth ( );
 	if ( g_TileStitch.cornersinner.size() > 0 || g_TileStitch.cornersouter.size() > 0 )
 	{
@@ -929,7 +1295,7 @@ void tilestitch_drawpanel ( void )
 	if ( ImGui::Button ( "Re-roll random pieces" ) ) { g_TileStitch.uSeed = (unsigned int)rand() + 1; bChanged = true; }
 	if ( bChanged ) tilestitch_rebuildall ( );
 	ImGui::Separator ( );
-	if ( ImGui::Button ( "Finish (Enter)" ) ) tilestitch_finish ( );
+	if ( ImGui::Button ( "Finish (Enter)" ) ) tilestitch_finishanddrop ( );
 	ImGui::SameLine ( );
 	if ( ImGui::Button ( "Cancel (Esc)" ) ) tilestitch_cancel ( );
 	ImGui::Separator ( );
@@ -957,6 +1323,33 @@ static void tilestitch_update ( void )
 	g_TileStitch.bHoverValid = tilestitch_pickcell ( &x, &z );
 	if ( g_TileStitch.bHoverValid ) { g_TileStitch.iHoverX = x; g_TileStitch.iHoverZ = z; }
 
+	// doors & windows: outline the wall under the mouse (yellow), and existing doors (green) / windows (blue)
+	if ( g_TileStitch.iMode == 3 )
+	{
+		for ( auto it = g_TileStitch.edges.begin(); it != g_TileStitch.edges.end(); ++it )
+		{
+			int v = it->second;
+			ImU32 col = v == 1 ? IM_COL32(80, 220, 80, 200) : ( v == 2 ? IM_COL32(80, 160, 255, 200) : IM_COL32(255, 140, 40, 200) );
+			tilestitch_drawedge ( tilestitch_keyx ( it->first.first ), tilestitch_keyz ( it->first.first ), it->first.second, col );
+		}
+		int ex, ez, es;
+		if ( tilestitch_pickedge ( &ex, &ez, &es ) )
+		{
+			if ( g_TileStitch.iEdgeChoice == 3 && !ImGui::GetIO().KeyCtrl )
+			{
+				// double door: both walls it would take, red if there is no room for it
+				int ax, az, a = ( es + 1 ) % 4;
+				if ( tilestitch_pickdouble ( ex, ez, es, &ax, &az ) )
+				{
+					tilestitch_drawedge ( ax, az, es, IM_COL32(255, 210, 40, 255) );
+					tilestitch_drawedge ( ax + g_iTileSideDX[a], az + g_iTileSideDZ[a], es, IM_COL32(255, 210, 40, 255) );
+				}
+				else tilestitch_drawedge ( ex, ez, es, IM_COL32(255, 60, 60, 255) );
+			}
+			else tilestitch_drawedge ( ex, ez, es, IM_COL32(255, 210, 40, 255) );
+		}
+	}
+
 	// drag painting
 	if ( g_TileStitch.bStroke )
 	{
@@ -966,7 +1359,7 @@ static void tilestitch_update ( void )
 
 	bool bTyping = ImGui::GetIO().WantTextInput;
 	if ( !bTyping && ImGui::IsKeyPressed ( 27 ) ) tilestitch_cancel ( ); // ESC = cancel the layout
-	if ( !bTyping && ImGui::IsKeyPressed ( 13 ) ) tilestitch_finish ( ); // ENTER = finish
+	if ( !bTyping && ImGui::IsKeyPressed ( 13 ) ) { tilestitch_finishanddrop ( ); return; } // ENTER = finish and free the cursor
 
 	// Object Tools closed: show the panel in its own window
 	if ( ImGui::GetFrameCount() - g_TileStitch.iPanelDrawnFrame > 2 )

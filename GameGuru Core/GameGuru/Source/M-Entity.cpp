@@ -2049,8 +2049,18 @@ void entity_loaddata ( void )
 		t.entityprofile[t.entid].tilecornerouter_s = "";
 		t.entityprofile[t.entid].tilebendinner_s = "";
 		t.entityprofile[t.entid].tilebendouter_s = "";
+		t.entityprofile[t.entid].tiledoorinner_s = "";
+		t.entityprofile[t.entid].tiledoorouter_s = "";
+		t.entityprofile[t.entid].tiledoorinsert_s = "";
+		t.entityprofile[t.entid].tilewindowinner_s = "";
+		t.entityprofile[t.entid].tilewindowouter_s = "";
+		t.entityprofile[t.entid].tilewindowinsert_s = "";
+		t.entityprofile[t.entid].tiledoubledoorinner_s = "";
+		t.entityprofile[t.entid].tiledoubledoorouter_s = "";
+		t.entityprofile[t.entid].tiledoubledoorinsert_s = "";
 		t.entityprofile[t.entid].tilesize = 100.0f;
 		t.entityprofile[t.entid].tilerotate = 0.0f;
+		t.entityprofile[t.entid].tiledoubledooroffset = 0.0f;
 		t.entityprofile[t.entid].tilecornerreplaces = 0;
 		
 		t.entityprofile[t.entid].effect_s = ""; //bIsDecal , needed reset.
@@ -2886,6 +2896,15 @@ void entity_loaddata ( void )
 						cmpStrConst( t_field_s, "tilecornerouter" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilecornerouter_s;
 						cmpStrConst( t_field_s, "tilebendinner" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilebendinner_s;
 						cmpStrConst( t_field_s, "tilebendouter" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilebendouter_s;
+						cmpStrConst( t_field_s, "tiledoorinner" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tiledoorinner_s;
+						cmpStrConst( t_field_s, "tiledoorouter" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tiledoorouter_s;
+						cmpStrConst( t_field_s, "tiledoorinsert" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tiledoorinsert_s;
+						cmpStrConst( t_field_s, "tilewindowinner" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilewindowinner_s;
+						cmpStrConst( t_field_s, "tilewindowouter" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilewindowouter_s;
+						cmpStrConst( t_field_s, "tilewindowinsert" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tilewindowinsert_s;
+						cmpStrConst( t_field_s, "tiledoubledoorinner" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tiledoubledoorinner_s;
+						cmpStrConst( t_field_s, "tiledoubledoorouter" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tiledoubledoorouter_s;
+						cmpStrConst( t_field_s, "tiledoubledoorinsert" ); if ( matched ) pTileList = &t.entityprofile[t.entid].tiledoubledoorinsert_s;
 						if ( pTileList && Len(t.value_s.Get()) > 0 )
 						{
 							cstr sPiece = t.value_s;
@@ -2900,6 +2919,8 @@ void entity_loaddata ( void )
 					if ( matched && t.value1_f > 0.0f ) t.entityprofile[t.entid].tilesize = t.value1_f;
 					cmpStrConst( t_field_s, "tilerotate" );
 					if ( matched ) t.entityprofile[t.entid].tilerotate = t.value1_f;
+					cmpStrConst( t_field_s, "tiledoubledooroffset" );
+					if ( matched ) t.entityprofile[t.entid].tiledoubledooroffset = t.value1_f;
 					cmpStrConst( t_field_s, "tilecornerreplaces" );
 					if ( matched ) t.entityprofile[t.entid].tilecornerreplaces = t.value1;
 
