@@ -2923,8 +2923,8 @@ void entity_loaddata ( void )
 					if ( matched ) t.entityprofile[t.entid].tilerotate = t.value1_f;
 					cmpStrConst( t_field_s, "tiledoubledooroffset" );
 					if ( matched ) t.entityprofile[t.entid].tiledoubledooroffset = t.value1_f;
-					// TILE STITCHER roofs: tileroof<slope|hip|valley|ridge|ridgeend|ridgecorner|ridget|ridgex|peak>[eave]<inner|outer>
-					if ( strncmp ( t_field_s, "tileroof", 8 ) == 0 && Len(t.value_s.Get()) > 0 )
+					// TILE STITCHER roofs (and tall-room walls, tiletall<part><lower|mid|upper><inner|outer>): tileroof<slope|hip|valley|ridge|ridgeend|ridgecorner|ridget|ridgex|peak>[eave]<inner|outer>
+					if ( ( strncmp ( t_field_s, "tileroof", 8 ) == 0 || strncmp ( t_field_s, "tiletall", 8 ) == 0 ) && Len(t.value_s.Get()) > 0 )
 					{
 						cstr sPiece = t.value_s;
 						cstr sLocalPiece = t.entpath_s + sPiece;
