@@ -470,9 +470,9 @@ struct tilestitchtype
 	std::set<long long> cells;
 	std::map<long long, std::vector<tileplacedtype>> placed;
 	// roofs: lists [type][0 plain / 1 eave][0 inner / 1 outer], options, pieces and what each cell's roof was built from
-	std::vector<int> roof[22][2][2];
+	std::vector<int> roof[25][2][2];
 	bool bRoof = true, bEaves = true, bTimber = true;
-	int iRoofTurn[22] = { 0 }; // extra turn per roof type in 90 degree steps (kit 'tileroofturn<type> = degrees')
+	int iRoofTurn[25] = { 0 }; // extra turn per roof type in 90 degree steps (kit 'tileroofturn<type> = degrees')
 	float fRoofRise = 100.0f;
 	std::map<long long, std::vector<tileplacedtype>> roofplaced;
 	std::map<long long, std::vector<int>> roofbuilt;
@@ -555,7 +555,7 @@ static bool tilestitch_haswindows ( void ) { return g_TileStitch.windowsinner.si
 static bool tilestitch_hasdoubledoors ( void ) { return g_TileStitch.doubledoorsinner.size() + g_TileStitch.doubledoorsouter.size() + g_TileStitch.doubledoorinserts.size() > 0; }
 static bool tilestitch_hasroof ( void )
 {
-	for ( int i = 0; i < 22; i++ ) for ( int e = 0; e < 2; e++ ) if ( g_TileStitch.roof[i][e][1].size() + g_TileStitch.roof[i][e][0].size() > 0 ) return true;
+	for ( int i = 0; i < 25; i++ ) for ( int e = 0; e < 2; e++ ) if ( g_TileStitch.roof[i][e][1].size() + g_TileStitch.roof[i][e][0].size() > 0 ) return true;
 	return false;
 }
 static bool tilestitch_hasgables ( void )
@@ -782,7 +782,7 @@ static bool tilestitch_header ( int x, int z, int s )
 }
 
 // roof piece types (names and turns are with the ROOFS code below)
-enum { eTileRoofSlope, eTileRoofHip, eTileRoofValley, eTileRoofRidge, eTileRoofRidgeEnd, eTileRoofRidgeCorner, eTileRoofRidgeT, eTileRoofRidgeX, eTileRoofPeak, eTileRoofJoinSide, eTileRoofJoinLeft, eTileRoofJoinRight, eTileRoofSaddle, eTileGableLeft, eTileGablePeak, eTileGableRight, eTileRoofVergeL, eTileRoofVergeR, eTileRoofVergeLR, eTileRoofRidgeVergeL, eTileRoofRidgeVergeR, eTileRoofRidgeVergeLR };
+enum { eTileRoofSlope, eTileRoofHip, eTileRoofValley, eTileRoofRidge, eTileRoofRidgeEnd, eTileRoofRidgeCorner, eTileRoofRidgeT, eTileRoofRidgeX, eTileRoofPeak, eTileRoofJoinSide, eTileRoofJoinLeft, eTileRoofJoinRight, eTileRoofSaddle, eTileGableLeft, eTileGablePeak, eTileGableRight, eTileRoofVergeL, eTileRoofVergeR, eTileRoofVergeLR, eTileRoofRidgeVergeL, eTileRoofRidgeVergeR, eTileRoofRidgeVergeLR, eTileRoofValleyVergeL, eTileRoofValleyVergeR, eTileRoofValleyVergeLR };
 
 // a lower roof running into this storey's wall on side s: 0 = no, 1 = inverse gable here (*pType 0 left,
 // 1 peak, 2 right), 2 = open (the roof is higher than this storey's wall bottom, the inverse gable is above)
@@ -964,9 +964,9 @@ static void tilestitch_buildcell ( int x, int z )
 }
 
 // ROOFS
-static const char* g_pTileRoofNames[22] = { "slope", "hip", "valley", "ridge", "ridgeend", "ridgecorner", "ridget", "ridgex", "peak", "joinside", "joinleft", "joinright", "saddle", "gableleft", "gablepeak", "gableright", "slopevergel", "slopeverger", "slopevergelverger", "ridgevergel", "ridgeverger", "ridgevergelverger" };
+static const char* g_pTileRoofNames[25] = { "slope", "hip", "valley", "ridge", "ridgeend", "ridgecorner", "ridget", "ridgex", "peak", "joinside", "joinleft", "joinright", "saddle", "gableleft", "gablepeak", "gableright", "slopevergel", "slopeverger", "slopevergelverger", "ridgevergel", "ridgeverger", "ridgevergelverger", "valleyvergel", "valleyverger", "valleyvergelverger" };
 // how the pieces are modelled (the ClayTile/Timber kit), in 90 degree steps on top of the rules below
-static const int g_iTileRoofBaseTurn[22] = { 2, 2, 2, 0, 3, 2, 0, 0, 0, 2, 1, 2, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0 };
+static const int g_iTileRoofBaseTurn[25] = { 2, 2, 2, 0, 3, 2, 0, 0, 0, 2, 1, 2, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0, 2, 2, 2 };
 
 static bool tilestitch_wallopen ( int x, int z, int s ) { return tilestitch_has ( x, z ) && !tilestitch_has ( x + g_iTileSideDX[s], z + g_iTileSideDZ[s] ); }
 
@@ -1154,10 +1154,18 @@ static void tilestitch_roofwanted ( std::map<long long, std::vector<int>>& wante
 					iBase = eTileRoofVergeL;
 					iFlags = t == eTileRoofSlope ? 0 : ( t == eTileRoofVergeLR ? 3 : t - eTileRoofVergeL + 1 );
 				}
+				else if ( ( t == eTileRoofValley || ( t >= eTileRoofValleyVergeL && t <= eTileRoofValleyVergeLR ) ) && ( gs == tt || gs == ( tt + 1 ) % 4 ) )
+				{
+					// a valley at a corner where two gables meet: along each gable it reads like the slope coming down into that corner
+					tt = gs == tt ? ( tt + 1 ) % 4 : tt;
+					iGable = tt == ( gs + 1 ) % 4 ? eTileGableRight : eTileGableLeft;
+					iBase = eTileRoofValleyVergeL;
+					iFlags = t == eTileRoofValley ? 0 : ( t == eTileRoofValleyVergeLR ? 3 : t - eTileRoofValleyVergeL + 1 );
+				}
 				if ( iFlags < 0 || !bGable ) continue;
 				// the piece overhangs the gable: its verge on the gable's side (left = the GableLeft end)
 				bool bLeftEnd = gs == ( tt + 3 ) % 4;
-				if ( iBase == eTileRoofVergeL ) bLeftEnd = !bLeftEnd;
+				if ( iBase == eTileRoofVergeL || iBase == eTileRoofValleyVergeL ) bLeftEnd = !bLeftEnd;
 				iFlags |= bLeftEnd ? 1 : 2;
 				w[i] = iBase + iFlags - 1;
 			}
@@ -1214,7 +1222,7 @@ static void tilestitch_buildroofcell ( long long key, const std::vector<int>& w 
 			int iUse = iType;
 			// a verge piece missing for this skin falls back to the plain slope or ridge
 			if ( iType >= eTileRoofVergeL && g_TileStitch.roof[iType][0][iSkin].size() + g_TileStitch.roof[iType][1][iSkin].size() == 0 )
-				iUse = iType >= eTileRoofRidgeVergeL ? eTileRoofRidge : eTileRoofSlope;
+				iUse = iType >= eTileRoofValleyVergeL ? eTileRoofValley : ( iType >= eTileRoofRidgeVergeL ? eTileRoofRidge : eTileRoofSlope );
 			const std::vector<int>& list = ( iEave && g_TileStitch.roof[iUse][1][iSkin].size() ) ? g_TileStitch.roof[iUse][1][iSkin] : g_TileStitch.roof[iUse][0][iSkin];
 			tilestitch_addpiece ( out, tilestitch_pick ( list, x, z, 200 + iType * 10 + iTurn + iSkin * 1000 ), cx, cy, cz, ( iTurn + g_iTileRoofBaseTurn[iUse] + g_TileStitch.iRoofTurn[iUse] ) * 90.0f );
 		}
@@ -1677,7 +1685,7 @@ static void tilestitch_resolveconstructselection ( void )
 					}
 					start = end + 1;
 				}
-				for ( int i = 0; i < 22; i++ )
+				for ( int i = 0; i < 25; i++ )
 					for ( int e = 0; e < 2; e++ )
 						for ( int k = 0; k < 2; k++ )
 						{
@@ -1720,7 +1728,7 @@ static void tilestitch_resolveconstructselection ( void )
 							std::string sKey = std::string("tiletall") + pTallPart[i] + pTallPos[j] + ( k ? "outer" : "inner" );
 							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.tall[i][j][k] );
 						}
-				for ( int i = 0; i < 22; i++ )
+				for ( int i = 0; i < 25; i++ )
 				{
 					std::string sKey = std::string("tileroofturn") + g_pTileRoofNames[i];
 					int iDeg = 0;
@@ -2089,7 +2097,7 @@ void tilestitch_drawpanel ( void )
 				ImGui::TextDisabled ( "tileroofturn<type> = degrees" );
 				const char* pTurns[] = { "0", "90", "180", "270" };
 				ImGui::PushItemWidth ( 70 );
-				for ( int i = 0; i < 22; i++ )
+				for ( int i = 0; i < 25; i++ )
 				{
 					if ( g_TileStitch.roof[i][0][1].size() + g_TileStitch.roof[i][1][1].size() + g_TileStitch.roof[i][0][0].size() + g_TileStitch.roof[i][1][0].size() == 0 ) continue;
 					char pLabel[64];
