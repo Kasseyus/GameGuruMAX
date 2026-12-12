@@ -470,9 +470,9 @@ struct tilestitchtype
 	std::set<long long> cells;
 	std::map<long long, std::vector<tileplacedtype>> placed;
 	// roofs: lists [type][0 plain / 1 eave][0 inner / 1 outer], options, pieces and what each cell's roof was built from
-	std::vector<int> roof[18][2][2];
+	std::vector<int> roof[22][2][2];
 	bool bRoof = true, bEaves = true, bTimber = true;
-	int iRoofTurn[18] = { 0 }; // extra turn per roof type in 90 degree steps (kit 'tileroofturn<type> = degrees')
+	int iRoofTurn[22] = { 0 }; // extra turn per roof type in 90 degree steps (kit 'tileroofturn<type> = degrees')
 	float fRoofRise = 100.0f;
 	std::map<long long, std::vector<tileplacedtype>> roofplaced;
 	std::map<long long, std::vector<int>> roofbuilt;
@@ -485,9 +485,14 @@ struct tilestitchtype
 	// tall rooms: cells of a storey with no floor (the room below goes on up); walls there use the
 	// kit 'tiletall<wall|corner|bend|door|window><lower|mid|upper><inner|outer>' pieces
 	std::set<long long> voids;
-	bool bNoFloor = false;
-	std::vector<int> tall[5][3][2];
+	bool bNoFloor = true; // upper storeys start with no floor (tall rooms); the Floor button turns floors on
+	std::vector<int> tall[6][3][2];
 	std::vector<int> headers[2]; // kit 'tiletallheaderinner/outer'
+	// skirting: an outer skin over the foundation on the ground storey, kit 'tiletall<wall|corner|bend>skirtouter'
+	std::vector<int> skirts[3];
+	// gables open the room up into the roof: kit 'tiletallgable<left|peak|right><lower|mid|upper><inner|outer>'
+	std::vector<int> gabletall[3][3][2];
+	bool bSkirt = true, bFoundation = true;
 	// inverse gables: a higher wall where a lower roof runs into it, open under the roof line
 	// [left/peak/right][plain/lower/mid/upper][inner/outer], kit 'tiletallinv<left|peak|right><plain|lower|mid|upper><inner|outer>'
 	std::vector<int> inverse[3][4][2];
@@ -550,7 +555,7 @@ static bool tilestitch_haswindows ( void ) { return g_TileStitch.windowsinner.si
 static bool tilestitch_hasdoubledoors ( void ) { return g_TileStitch.doubledoorsinner.size() + g_TileStitch.doubledoorsouter.size() + g_TileStitch.doubledoorinserts.size() > 0; }
 static bool tilestitch_hasroof ( void )
 {
-	for ( int i = 0; i < 18; i++ ) for ( int e = 0; e < 2; e++ ) if ( g_TileStitch.roof[i][e][1].size() + g_TileStitch.roof[i][e][0].size() > 0 ) return true;
+	for ( int i = 0; i < 22; i++ ) for ( int e = 0; e < 2; e++ ) if ( g_TileStitch.roof[i][e][1].size() + g_TileStitch.roof[i][e][0].size() > 0 ) return true;
 	return false;
 }
 static bool tilestitch_hasgables ( void )
@@ -754,6 +759,12 @@ static int tilestitch_tallpos ( int x, int z, int s )
 	}
 	auto up = g_TileStitch.levels.find ( g_TileStitch.iLevel + 1 );
 	if ( up != g_TileStitch.levels.end() && up->second.voids.count ( k ) ) bAbove = wallat ( up->second );
+	// the top wall under a gable: the room carries on up into the gable
+	if ( s >= 0 && !bAbove && g_TileStitch.gables.count ( std::make_pair ( k, s ) ) && ( up == g_TileStitch.levels.end() || up->second.cells.count ( k ) == 0 ) )
+	{
+		// a gable piece (and maybe walls) stands on top of this wall
+		bAbove = true;
+	}
 	if ( bBelow && bAbove ) return 1;
 	if ( bBelow ) return 2;
 	if ( bAbove ) return 0;
@@ -771,7 +782,7 @@ static bool tilestitch_header ( int x, int z, int s )
 }
 
 // roof piece types (names and turns are with the ROOFS code below)
-enum { eTileRoofSlope, eTileRoofHip, eTileRoofValley, eTileRoofRidge, eTileRoofRidgeEnd, eTileRoofRidgeCorner, eTileRoofRidgeT, eTileRoofRidgeX, eTileRoofPeak, eTileRoofJoinSide, eTileRoofJoinLeft, eTileRoofJoinRight, eTileRoofSaddle, eTileGableLeft, eTileGablePeak, eTileGableRight, eTileRoofVergeL, eTileRoofVergeR };
+enum { eTileRoofSlope, eTileRoofHip, eTileRoofValley, eTileRoofRidge, eTileRoofRidgeEnd, eTileRoofRidgeCorner, eTileRoofRidgeT, eTileRoofRidgeX, eTileRoofPeak, eTileRoofJoinSide, eTileRoofJoinLeft, eTileRoofJoinRight, eTileRoofSaddle, eTileGableLeft, eTileGablePeak, eTileGableRight, eTileRoofVergeL, eTileRoofVergeR, eTileRoofVergeLR, eTileRoofRidgeVergeL, eTileRoofRidgeVergeR, eTileRoofRidgeVergeLR };
 
 // a lower roof running into this storey's wall on side s: 0 = no, 1 = inverse gable here (*pType 0 left,
 // 1 peak, 2 right), 2 = open (the roof is higher than this storey's wall bottom, the inverse gable is above)
@@ -874,7 +885,8 @@ static void tilestitch_buildcell ( int x, int z )
 		if ( iInv == 2 ) continue;
 		if ( iInv == 1 )
 		{
-			int iPos = iTall + 1;
+			// the opening under it has no wall below, so judge the stack by the room's cells (never lower)
+			int iPos = iCellTall + 1;
 			for ( int iSkin = 0; iSkin < 2; iSkin++ )
 			{
 				const std::vector<int>* pList = &g_TileStitch.inverse[iInvType][iPos][iSkin];
@@ -884,7 +896,11 @@ static void tilestitch_buildcell ( int x, int z )
 			}
 			continue;
 		}
-		if ( g_TileStitch.iLevel == 0 ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.foundations, x, z, 30 + s ), cx, cy, cz, fYaw );
+		if ( g_TileStitch.iLevel == 0 )
+		{
+			if ( g_TileStitch.bFoundation ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.foundations, x, z, 30 + s ), cx, cy, cz, fYaw );
+			if ( g_TileStitch.bSkirt ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.skirts[0], x, z, 80 + s ), cx, cy, cz, fYaw );
+		}
 		// a door or window on this side swaps both wall skins and adds the door/window itself
 		int iEdge = 0;
 		auto itEdge = g_TileStitch.edges.find ( std::make_pair ( key, s ) );
@@ -904,18 +920,21 @@ static void tilestitch_buildcell ( int x, int z )
 			continue;
 		}
 		if ( iEdge == 4 ) continue; // second half of a double door: its pieces belong to the cell beside it
+		if ( iEdge == 3 && iTall > 0 ) iEdge = 0; // in a tall room double doors only go in the lowest storey
 		if ( iEdge == 3 )
 		{
+			const std::vector<int>& ddin = tilestitch_talllist ( 5, iTall, 0, g_TileStitch.doubledoorsinner );
+			const std::vector<int>& ddout = tilestitch_talllist ( 5, iTall, 1, g_TileStitch.doubledoorsouter );
 			int a = ( s + 1 ) % 4;
 			float fAlong = g_TileStitch.fDoubleOffset;
 			float mx = cx + g_iTileSideDX[a] * fAlong, mz = cz + g_iTileSideDZ[a] * fAlong;
 			float px = cx + g_iTileSideDX[a] * fSize, pz = cz + g_iTileSideDZ[a] * fSize;
 			unsigned int uSlot = 140 + s;
 			// a skin with no double door piece keeps plain walls on both cells
-			if ( g_TileStitch.doubledoorsinner.size() ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.doubledoorsinner, x, z, uSlot ), mx, cy, mz, fYaw );
-			else { tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsinner, x, z, 10 + s ), cx, cy, cz, fYaw ); tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsinner, x + g_iTileSideDX[a], z + g_iTileSideDZ[a], 10 + s ), px, cy, pz, fYaw ); }
-			if ( g_TileStitch.doubledoorsouter.size() ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.doubledoorsouter, x, z, uSlot + 1000 ), mx, cy, mz, fYaw );
-			else { tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsouter, x, z, 20 + s ), cx, cy, cz, fYaw ); tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsouter, x + g_iTileSideDX[a], z + g_iTileSideDZ[a], 20 + s ), px, cy, pz, fYaw ); }
+			if ( ddin.size() ) tilestitch_addpiece ( out, tilestitch_pick ( ddin, x, z, uSlot ), mx, cy, mz, fYaw );
+			else { tilestitch_addpiece ( out, tilestitch_pick ( wallin, x, z, 10 + s ), cx, cy, cz, fYaw ); tilestitch_addpiece ( out, tilestitch_pick ( wallin, x + g_iTileSideDX[a], z + g_iTileSideDZ[a], 10 + s ), px, cy, pz, fYaw ); }
+			if ( ddout.size() ) tilestitch_addpiece ( out, tilestitch_pick ( ddout, x, z, uSlot + 1000 ), mx, cy, mz, fYaw );
+			else { tilestitch_addpiece ( out, tilestitch_pick ( wallout, x, z, 20 + s ), cx, cy, cz, fYaw ); tilestitch_addpiece ( out, tilestitch_pick ( wallout, x + g_iTileSideDX[a], z + g_iTileSideDZ[a], 20 + s ), px, cy, pz, fYaw ); }
 			tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.doubledoorinserts, x, z, uSlot + 2000 ), mx, cy, mz, fYaw );
 			continue;
 		}
@@ -935,14 +954,19 @@ static void tilestitch_buildcell ( int x, int z )
 			tilestitch_addpiece ( out, tilestitch_pick ( tilestitch_talllist ( 2, iCellTall, 0, g_TileStitch.bendsinner ), x, z, 60 + v ), cx, cy, cz, fYaw );
 			tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.bendsouter, x, z, 70 + v ), cx, cy, cz, fYaw );
 		}
+		if ( g_TileStitch.iLevel == 0 && g_TileStitch.bSkirt )
+		{
+			if ( bOuter[v] ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.skirts[1], x, z, 90 + v ), cx, cy, cz, fYaw );
+			if ( bInner[v] ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.skirts[2], x, z, 95 + v ), cx, cy, cz, fYaw );
+		}
 	}
 	if ( out.empty() ) g_TileStitch.placed.erase ( key );
 }
 
 // ROOFS
-static const char* g_pTileRoofNames[18] = { "slope", "hip", "valley", "ridge", "ridgeend", "ridgecorner", "ridget", "ridgex", "peak", "joinside", "joinleft", "joinright", "saddle", "gableleft", "gablepeak", "gableright", "slopevergel", "slopeverger" };
+static const char* g_pTileRoofNames[22] = { "slope", "hip", "valley", "ridge", "ridgeend", "ridgecorner", "ridget", "ridgex", "peak", "joinside", "joinleft", "joinright", "saddle", "gableleft", "gablepeak", "gableright", "slopevergel", "slopeverger", "slopevergelverger", "ridgevergel", "ridgeverger", "ridgevergelverger" };
 // how the pieces are modelled (the ClayTile/Timber kit), in 90 degree steps on top of the rules below
-static const int g_iTileRoofBaseTurn[18] = { 2, 2, 2, 0, 3, 2, 0, 0, 0, 3, 3, 1, 0, 0, 0, 0, 0, 0 };
+static const int g_iTileRoofBaseTurn[22] = { 2, 2, 2, 0, 3, 2, 0, 0, 0, 2, 1, 2, 0, 0, 0, 0, 2, 2, 2, 0, 0, 0 };
 
 static bool tilestitch_wallopen ( int x, int z, int s ) { return tilestitch_has ( x, z ) && !tilestitch_has ( x + g_iTileSideDX[s], z + g_iTileSideDZ[s] ); }
 
@@ -974,7 +998,7 @@ static bool tilestitch_gablefits ( const std::vector<long long>& run, int s )
 }
 
 // a gable whose wall run was changed in any way goes back to a normal roof
-static void tilestitch_checkgables ( void )
+static void tilestitch_checkgables ( std::set<long long>* pRemoved )
 {
 	std::map<int, std::vector<std::pair<long long,int>>> byid;
 	for ( auto it = g_TileStitch.gables.begin(); it != g_TileStitch.gables.end(); ++it ) byid[it->second].push_back ( it->first );
@@ -985,7 +1009,7 @@ static void tilestitch_checkgables ( void )
 		tilestitch_gablerun ( tilestitch_keyx ( e.first ), tilestitch_keyz ( e.first ), e.second, run );
 		bool bOK = run.size() == it->second.size();
 		for ( size_t i = 0; i < it->second.size() && bOK; i++ ) if ( it->second[i].second != e.second || std::find ( run.begin(), run.end(), it->second[i].first ) == run.end() ) bOK = false;
-		if ( !bOK ) for ( size_t i = 0; i < it->second.size(); i++ ) g_TileStitch.gables.erase ( it->second[i] );
+		if ( !bOK ) for ( size_t i = 0; i < it->second.size(); i++ ) { g_TileStitch.gables.erase ( it->second[i] ); if ( pRemoved ) pRemoved->insert ( it->second[i].first ); }
 	}
 }
 
@@ -1116,13 +1140,26 @@ static void tilestitch_roofwanted ( std::map<long long, std::vector<int>>& wante
 			size_t nPairs = w.size();
 			for ( size_t i = 2; i + 1 < nPairs; i += 2 )
 			{
-				if ( w[i] == eTileRoofRidge ) iGable = eTileGablePeak;
-				else if ( w[i] == eTileRoofSlope && ( w[i + 1] == ( gs + 1 ) % 4 || w[i + 1] == ( gs + 3 ) % 4 ) )
+				// verge flags so far: 1 left, 2 right (a piece can have a gable at both ends)
+				int t = w[i], tt = w[i + 1], iFlags = -1, iBase = 0;
+				if ( t == eTileRoofRidge || ( t >= eTileRoofRidgeVergeL && t <= eTileRoofRidgeVergeLR ) )
 				{
-					bool bLeft = w[i + 1] == ( gs + 3 ) % 4;
-					iGable = bLeft ? eTileGableLeft : eTileGableRight;
-					if ( bGable ) w[i] = bLeft ? eTileRoofVergeL : eTileRoofVergeR; // the slope overhangs the gable
+					iGable = eTileGablePeak;
+					iBase = eTileRoofRidgeVergeL;
+					iFlags = t == eTileRoofRidge ? 0 : t - eTileRoofRidgeVergeL + 1;
 				}
+				else if ( ( t == eTileRoofSlope || ( t >= eTileRoofVergeL && t <= eTileRoofVergeLR ) ) && ( tt == ( gs + 1 ) % 4 || tt == ( gs + 3 ) % 4 ) )
+				{
+					iGable = tt == ( gs + 1 ) % 4 ? eTileGableRight : eTileGableLeft;
+					iBase = eTileRoofVergeL;
+					iFlags = t == eTileRoofSlope ? 0 : ( t == eTileRoofVergeLR ? 3 : t - eTileRoofVergeL + 1 );
+				}
+				if ( iFlags < 0 || !bGable ) continue;
+				// the piece overhangs the gable: its verge on the gable's side (left = the GableLeft end)
+				bool bLeftEnd = gs == ( tt + 3 ) % 4;
+				if ( iBase == eTileRoofVergeL ) bLeftEnd = !bLeftEnd;
+				iFlags |= bLeftEnd ? 1 : 2;
+				w[i] = iBase + iFlags - 1;
 			}
 			if ( iGable >= 0 ) { w.push_back ( iGable ); w.push_back ( gs + ( bAbut ? 4 : 0 ) ); }
 		}
@@ -1143,28 +1180,41 @@ static void tilestitch_buildroofcell ( long long key, const std::vector<int>& w 
 	for ( size_t i = 2; i + 1 < w.size(); i += 2 )
 	{
 		int iType = w[i], iTurn = w[i + 1];
-		if ( iType >= eTileGableLeft )
+		if ( iType >= eTileGableLeft && iType <= eTileGableRight )
 		{
 			// gable: floor-level pivot like walls, lifted by the ring, with plain walls filling up to it
 			if ( iTurn >= 4 ) continue; // abutment marker: the higher storey's wall takes an inverse gable
 			bool bInnerOnly = false;
 			float fFloor = tilestitch_floory ( );
-			float fYaw = ( iTurn + g_TileStitch.iRoofTurn[iType] ) * 90.0f;
+			float fYaw = ( iTurn + g_iTileRoofBaseTurn[iType] + g_TileStitch.iRoofTurn[iType] ) * 90.0f;
+			// rows of the gable over the wall top: row 1 sits on the wall, the highest row of the whole run is UPPER, the rest MID
+			int iTopRow = w[0] + 1;
+			{
+				int a = ( iTurn + 1 ) % 4, n = 1;
+				for ( int d = 1; g_TileStitch.gables.count ( std::make_pair ( tilestitch_key ( x + g_iTileSideDX[a] * d, z + g_iTileSideDZ[a] * d ), iTurn ) ); d++ ) n++;
+				for ( int d = 1; g_TileStitch.gables.count ( std::make_pair ( tilestitch_key ( x - g_iTileSideDX[a] * d, z - g_iTileSideDZ[a] * d ), iTurn ) ); d++ ) n++;
+				if ( ( n - 1 ) / 2 + 1 > iTopRow ) iTopRow = ( n - 1 ) / 2 + 1;
+			}
 			for ( int k = 1; k <= w[0]; k++ )
 			{
-				tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsinner, x, z, 300 + iTurn + k * 4 ), cx, fFloor + k * fSize, cz, iTurn * 90.0f );
-				if ( !bInnerOnly ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.wallsouter, x, z, 1300 + iTurn + k * 4 ), cx, fFloor + k * fSize, cz, iTurn * 90.0f );
+				// the walls filling up to the gable carry the room's stack on up (MID, or UPPER in the top row)
+				tilestitch_addpiece ( out, tilestitch_pick ( tilestitch_talllist ( 0, k == iTopRow ? 2 : 1, 0, g_TileStitch.wallsinner ), x, z, 300 + iTurn + k * 4 ), cx, fFloor + k * fSize, cz, iTurn * 90.0f );
+				if ( !bInnerOnly ) tilestitch_addpiece ( out, tilestitch_pick ( tilestitch_talllist ( 0, k == iTopRow ? 2 : 1, 1, g_TileStitch.wallsouter ), x, z, 1300 + iTurn + k * 4 ), cx, fFloor + k * fSize, cz, iTurn * 90.0f );
 			}
 			for ( int iSkin = bInnerOnly ? 0 : 1; iSkin >= 0; iSkin-- )
-				tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.roof[iType][0][iSkin], x, z, 400 + iType * 10 + iTurn + iSkin * 1000 ), cx, fFloor + fSize + w[0] * g_TileStitch.fRoofRise, cz, fYaw );
+			{
+				const std::vector<int>& top = g_TileStitch.gabletall[iType - eTileGableLeft][w[0] + 1 >= iTopRow ? 2 : 1][iSkin];
+				tilestitch_addpiece ( out, tilestitch_pick ( top.size() ? top : g_TileStitch.roof[iType][0][iSkin], x, z, 400 + iType * 10 + iTurn + iSkin * 1000 ), cx, fFloor + fSize + w[0] * g_TileStitch.fRoofRise, cz, fYaw );
+			}
 			continue;
 		}
 		for ( int iSkin = 1; iSkin >= 0; iSkin-- )
 		{
 			if ( iSkin == 0 && g_TileStitch.bTimber == false ) continue;
 			int iUse = iType;
-			// a verge slope with no verge piece for this skin uses the plain slope
-			if ( ( iType == eTileRoofVergeL || iType == eTileRoofVergeR ) && g_TileStitch.roof[iType][0][iSkin].size() + g_TileStitch.roof[iType][1][iSkin].size() == 0 ) iUse = eTileRoofSlope;
+			// a verge piece missing for this skin falls back to the plain slope or ridge
+			if ( iType >= eTileRoofVergeL && g_TileStitch.roof[iType][0][iSkin].size() + g_TileStitch.roof[iType][1][iSkin].size() == 0 )
+				iUse = iType >= eTileRoofRidgeVergeL ? eTileRoofRidge : eTileRoofSlope;
 			const std::vector<int>& list = ( iEave && g_TileStitch.roof[iUse][1][iSkin].size() ) ? g_TileStitch.roof[iUse][1][iSkin] : g_TileStitch.roof[iUse][0][iSkin];
 			tilestitch_addpiece ( out, tilestitch_pick ( list, x, z, 200 + iType * 10 + iTurn + iSkin * 1000 ), cx, cy, cz, ( iTurn + g_iTileRoofBaseTurn[iUse] + g_TileStitch.iRoofTurn[iUse] ) * 90.0f );
 		}
@@ -1196,12 +1246,14 @@ static void tilestitch_updateroof ( bool bAll, std::set<long long>* pChanged = N
 	}
 }
 
-static void tilestitch_builddirty ( const std::set<long long>& dirty, bool bAllRoofs = false )
+static void tilestitch_builddirty ( const std::set<long long>& dirtyIn, bool bAllRoofs = false )
 {
-	if ( dirty.empty() && bAllRoofs == false ) return;
+	if ( dirtyIn.empty() && bAllRoofs == false ) return;
 	tilestitchcursorstore store;
 	tilestitch_storecursor ( store );
-	tilestitch_checkgables ( );
+	// a gable that goes back to a normal roof changes the walls under it too
+	std::set<long long> dirty = dirtyIn;
+	tilestitch_checkgables ( &dirty );
 	for ( auto it = dirty.begin(); it != dirty.end(); ++it )
 		tilestitch_buildcell ( tilestitch_keyx ( *it ), tilestitch_keyz ( *it ) );
 	std::set<long long> roofHere, roofBelow;
@@ -1625,14 +1677,14 @@ static void tilestitch_resolveconstructselection ( void )
 					}
 					start = end + 1;
 				}
-				for ( int i = 0; i < 18; i++ )
+				for ( int i = 0; i < 22; i++ )
 					for ( int e = 0; e < 2; e++ )
 						for ( int k = 0; k < 2; k++ )
 						{
 							std::string sKey = std::string("tileroof") + g_pTileRoofNames[i] + ( e ? "eave" : "" ) + ( k ? "outer" : "inner" );
 							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.roof[i][e][k] );
 						}
-				static const char* pTallPart[5] = { "wall", "corner", "bend", "door", "window" };
+				static const char* pTallPart[6] = { "wall", "corner", "bend", "door", "window", "doubledoor" };
 				static const char* pTallPos[3] = { "lower", "mid", "upper" };
 				static const char* pInvType[3] = { "left", "peak", "right" };
 				static const char* pInvPos[4] = { "plain", "lower", "mid", "upper" };
@@ -1648,14 +1700,27 @@ static void tilestitch_resolveconstructselection ( void )
 					std::string sKey = std::string("tiletallheader") + ( k ? "outer" : "inner" );
 					tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.headers[k] );
 				}
-				for ( int i = 0; i < 5; i++ )
+				for ( int i = 0; i < 3; i++ )
+					for ( int j = 0; j < 3; j++ )
+						for ( int k = 0; k < 2; k++ )
+						{
+							std::string sKey = std::string("tiletallgable") + pInvType[i] + pTallPos[j] + ( k ? "outer" : "inner" );
+							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.gabletall[i][j][k] );
+						}
+				static const char* pSkirt[3] = { "wall", "corner", "bend" };
+				for ( int i = 0; i < 3; i++ )
+				{
+					std::string sKey = std::string("tiletall") + pSkirt[i] + "skirtouter";
+					tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.skirts[i] );
+				}
+				for ( int i = 0; i < 6; i++ )
 					for ( int j = 0; j < 3; j++ )
 						for ( int k = 0; k < 2; k++ )
 						{
 							std::string sKey = std::string("tiletall") + pTallPart[i] + pTallPos[j] + ( k ? "outer" : "inner" );
 							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.tall[i][j][k] );
 						}
-				for ( int i = 0; i < 18; i++ )
+				for ( int i = 0; i < 22; i++ )
 				{
 					std::string sKey = std::string("tileroofturn") + g_pTileRoofNames[i];
 					int iDeg = 0;
@@ -1668,6 +1733,7 @@ static void tilestitch_resolveconstructselection ( void )
 			// a new kit starts with Brush and Wall
 			g_TileStitch.iMode = 1;
 			g_TileStitch.iLastPaintMode = 1;
+			g_TileStitch.bNoFloor = true;
 			// the opening picked last may not be in this kit
 			bool bChoiceOK = ( g_TileStitch.iEdgeChoice == 1 && tilestitch_hasdoors() ) || ( g_TileStitch.iEdgeChoice == 2 && tilestitch_haswindows() ) || ( g_TileStitch.iEdgeChoice == 3 && tilestitch_hasdoubledoors() ) || ( g_TileStitch.iEdgeChoice == 5 && tilestitch_hasgables() );
 			if ( bChoiceOK == false ) g_TileStitch.iEdgeChoice = tilestitch_hasdoors() ? 1 : ( tilestitch_hasdoubledoors() ? 3 : ( tilestitch_haswindows() ? 2 : 5 ) );
@@ -1708,9 +1774,10 @@ static bool tilestitch_handleclick ( void )
 			// gable: the whole straight wall run; on a gable already (or Ctrl) = back to a normal roof
 			auto itG = g_TileStitch.gables.find ( ek );
 			int iOld = itG != g_TileStitch.gables.end() ? itG->second : 0;
+			std::set<long long> dirty;
 			if ( iOld )
 			{
-				for ( auto it = g_TileStitch.gables.begin(); it != g_TileStitch.gables.end(); ) { if ( it->second == iOld ) it = g_TileStitch.gables.erase ( it ); else ++it; }
+				for ( auto it = g_TileStitch.gables.begin(); it != g_TileStitch.gables.end(); ) { if ( it->second == iOld ) { dirty.insert ( it->first.first ); it = g_TileStitch.gables.erase ( it ); } else ++it; }
 			}
 			else if ( !ImGui::GetIO().KeyCtrl )
 			{
@@ -1718,9 +1785,8 @@ static bool tilestitch_handleclick ( void )
 				tilestitch_gablerun ( ex, ez, es, run );
 				if ( tilestitch_gablefits ( run, es ) == false ) run.clear();
 				int id = g_TileStitch.iNextGable++;
-				for ( size_t i = 0; i < run.size(); i++ ) g_TileStitch.gables[std::make_pair ( run[i], es )] = id;
+				for ( size_t i = 0; i < run.size(); i++ ) { g_TileStitch.gables[std::make_pair ( run[i], es )] = id; dirty.insert ( run[i] ); }
 			}
-			std::set<long long> dirty;
 			dirty.insert ( ek.first );
 			tilestitch_builddirty ( dirty );
 			return true;
@@ -1830,6 +1896,26 @@ static bool tilestitch_iconbutton ( const char* pID, const char* pLabel, int iIc
 		dl->AddLine ( ImVec2 ( c.x + 8.0f, c.y - 10.0f * d ), ImVec2 ( c.x + 8.0f, c.y + 10.0f * d ), colLine, 2.5f );
 		dl->AddTriangleFilled ( ImVec2 ( c.x + 2.0f, c.y + 6.0f * d ), ImVec2 ( c.x + 14.0f, c.y + 6.0f * d ), ImVec2 ( c.x + 8.0f, c.y + 13.0f * d ), colLine );
 	}
+	else if ( iIcon == 14 || iIcon == 15 )
+	{
+		// foundation: logs under the wall; skirting: a band over them
+		dl->AddRectFilled ( ImVec2 ( c.x - 14.0f, c.y - 14.0f ), ImVec2 ( c.x + 14.0f, c.y + 2.0f ), colWall );
+		for ( int i = 0; i < 4; i++ ) dl->AddCircleFilled ( ImVec2 ( c.x - 10.5f + i * 7.0f, c.y + 7.0f ), 3.5f, colWood );
+		if ( iIcon == 15 ) dl->AddRectFilled ( ImVec2 ( c.x - 15.0f, c.y - 1.0f ), ImVec2 ( c.x + 15.0f, c.y + 11.0f ), IM_COL32(90, 90, 96, a) );
+		dl->AddLine ( ImVec2 ( c.x - 18.0f, c.y + 12.0f ), ImVec2 ( c.x + 18.0f, c.y + 12.0f ), colLine, 1.5f );
+	}
+	else if ( iIcon == 13 )
+	{
+		// floor: boards seen from above at an angle
+		ImVec2 q[4] = { ImVec2 ( c.x - 16.0f, c.y + 8.0f ), ImVec2 ( c.x - 6.0f, c.y - 10.0f ), ImVec2 ( c.x + 16.0f, c.y - 10.0f ), ImVec2 ( c.x + 6.0f, c.y + 8.0f ) };
+		dl->AddConvexPolyFilled ( q, 4, colWood );
+		for ( int i = 1; i < 4; i++ )
+		{
+			float f = i / 4.0f;
+			dl->AddLine ( ImVec2 ( q[0].x + ( q[3].x - q[0].x ) * f, q[0].y ), ImVec2 ( q[1].x + ( q[2].x - q[1].x ) * f, q[1].y ), colMortar, 1.0f );
+		}
+		dl->AddPolyline ( q, 4, colLine, true, 1.5f );
+	}
 	else if ( iIcon == 6 )
 	{
 		// gable: a wall with a triangle on top
@@ -1927,8 +2013,8 @@ void tilestitch_drawpanel ( void )
 		if ( g_TileStitch.iLevel > 0 )
 		{
 			ImGui::SameLine ( );
-			ImGui::Checkbox ( "No floor", &g_TileStitch.bNoFloor );
-			if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Paint cells with no floor: the room below goes on up into a tall room.\nPaint over a cell again to change it." );
+			if ( tilestitch_iconbutton ( "##tsfloor", "Floor", 13, !g_TileStitch.bNoFloor, true, true ) ) g_TileStitch.bNoFloor = !g_TileStitch.bNoFloor;
+			if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "On: paint cells with a floor (a normal storey).\nOff: no floor, the room below goes on up into a tall room.\nPaint over a cell again to change it." );
 		}
 	}
 	else
@@ -1974,6 +2060,15 @@ void tilestitch_drawpanel ( void )
 	if ( ImGui::DragFloat ( "Height offset", &g_TileStitch.fHeightOffset, 1.0f, -10000.0f, 10000.0f, "%.0f" ) ) bChanged = true;
 	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "The floor sits at the ground height of the first painted cell plus this" );
 	ImGui::PopItemWidth ( );
+	if ( g_TileStitch.foundations.size() + g_TileStitch.skirts[0].size() > 0 )
+	{
+		ImGui::Text ( "Base" );
+		if ( tilestitch_iconbutton ( "##tsfound", "Foundation", 14, g_TileStitch.bFoundation, true, g_TileStitch.foundations.size() > 0 ) ) { g_TileStitch.bFoundation = !g_TileStitch.bFoundation; bChanged = true; }
+		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Foundation pieces under the ground storey walls" );
+		ImGui::SameLine ( );
+		if ( tilestitch_iconbutton ( "##tsskirt", "Skirting", 15, g_TileStitch.bSkirt, true, g_TileStitch.skirts[0].size() > 0 ) ) { g_TileStitch.bSkirt = !g_TileStitch.bSkirt; bChanged = true; }
+		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "An outer skirting over the foundation (kit WallSKIRT / CornerSKIRT)" );
+	}
 	if ( tilestitch_hasroof() )
 	{
 		ImGui::Text ( "Roof" );
@@ -1994,7 +2089,7 @@ void tilestitch_drawpanel ( void )
 				ImGui::TextDisabled ( "tileroofturn<type> = degrees" );
 				const char* pTurns[] = { "0", "90", "180", "270" };
 				ImGui::PushItemWidth ( 70 );
-				for ( int i = 0; i < 18; i++ )
+				for ( int i = 0; i < 22; i++ )
 				{
 					if ( g_TileStitch.roof[i][0][1].size() + g_TileStitch.roof[i][1][1].size() + g_TileStitch.roof[i][0][0].size() + g_TileStitch.roof[i][1][0].size() == 0 ) continue;
 					char pLabel[64];
