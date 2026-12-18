@@ -2932,6 +2932,9 @@ void entity_loaddata ( void )
 						if ( FileExist ( sLocalCheck.Get() ) == 1 ) sPiece = sLocalPiece;
 						t.entityprofile[t.entid].tileroof_s = t.entityprofile[t.entid].tileroof_s + cstr(t_field_s) + cstr("=") + sPiece + cstr(";");
 					}
+					// 'tilekit = auto' makes a tile kit that finds its pieces in its own folder by name
+					cmpStrConst( t_field_s, "tilekit" );
+					if ( matched && Len(t.entityprofile[t.entid].tilefloor_s.Get()) == 0 ) t.entityprofile[t.entid].tilefloor_s = "auto";
 					cmpStrConst( t_field_s, "tilerise" );
 					if ( matched && t.value1_f > 0.0f ) t.entityprofile[t.entid].tilerise = t.value1_f;
 					cmpStrConst( t_field_s, "tilecornerreplaces" );

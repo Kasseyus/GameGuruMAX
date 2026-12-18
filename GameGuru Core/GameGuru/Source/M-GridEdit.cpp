@@ -502,6 +502,17 @@ struct tilestitchtype
 	// upper floors: a ceiling under a floor that has a room below, railings where a floor edge drops into a tall room
 	// kit 'tiletallceiling', 'tiletallrailing' (on the +Z edge like walls), 'tiletallrailingcorner' (+X +Z corner)
 	std::vector<int> ceilings, railings[2];
+	// a fascia along the same open floor edges, pivot at the floor top ('tiletallflooredge', +Z edge like walls),
+	// its corner ('tiletallflooredgecorner', +X +Z) and versions with an end-stop where the run ends at a wall:
+	// [0] plain, [1] stop on the left, [2] stop on the right, [3] both ('tiletallflooredgestopl|stopr|stoplr')
+	std::vector<int> flooredges[4], flooredgecorners;
+	// the fascia on the edge where narrow stairs arrive (notched round them): [1 cornerL + 2 cornerR + 4 stopL + 8 stopR]
+	// 'tiletallflooredgestair[cornerl][cornerr][stopl][stopr]', the corners wrap round onto the open sides beside it
+	std::vector<int> flooredgestairs[16];
+	// the same for narrow stairs against a wall: [0 left / 1 right][plain / corner / stop on the open end]
+	std::vector<int> flooredgestairside[2][3];
+	// skirting under the outer header over open ground, with the Skirting toggle ('tiletallheader[corner]skirtouter')
+	std::vector<int> headerskirts[2];
 	// stairs: start cell -> the side they climb towards (+4 = long, two cells); they climb one storey and cut
 	// the floor above them. Kit 'tiletallstairs' / 'tiletallstairslong', pivot at the start cell, climbing to +Z
 	std::map<long long, int> stairs;
@@ -510,6 +521,8 @@ struct tilestitchtype
 	// the full stair set: [short/long][narrow/wide][no rails / rail left / rail right / both] (left = on your left walking up),
 	// kit 'tiletallstairs[long]<narrow|wide>[raill|railr|railrraill]'; value bit 8 = wide. A side with a wall gets no rail.
 	std::vector<int> stairset[2][2][4];
+	// narrow stairs pushed against a wall on their left / right [long][0 left / 1 right][rails] ('tiletallstairs[long]narrow<left|right>[rails]')
+	std::vector<int> stairside[2][2][4];
 	int iStairWide = 0;
 	// inside walls: on the line between two painted cells, stored on the south/west cell as side 0 (north) or 1 (east).
 	// Both faces use the inner wall (doorway / window hole) pieces, a door or window in one goes in 'edges' under the same key.
@@ -521,12 +534,26 @@ struct tilestitchtype
 	// and soffits under a floor that overhangs the storey below; [inner/outer] skins at the same pivot
 	// kit 'tiletallheader<inner|outer>', 'tiletallheadercorner<inner|outer>', 'tiletallsoffit<inner|outer>'
 	std::vector<int> beams[2], soffits[2], beamcorners[2], soffitcorners[2]; // + 'tiletallsoffitcorner<inner|outer>' where two overhang edges meet
-	// styles: kit files named like the basic one plus a capitals descriptor (Soffit_A, SoffitORNATE_A, SoffitCornerORNATE_A...)
-	// [piece 0 header 1 header corner 2 soffit 3 soffit corner][inner/outer] descriptor -> pieces; a style is chosen per
-	// group [0 header inner 1 header outer 2 soffit inner 3 soffit outer], the basic one first, else the first found
-	std::map<std::string, std::vector<int>> stylevariants[4][2];
-	std::vector<std::string> stylenames[4];
-	int iStyle[4] = { 0, 0, 0, 0 };
+	// skirting under the outer soffit (so a raised building doesn't float), shown with the Skirting toggle:
+	// [0] 'tiletallsoffitskirtouter', [1] 'tiletallsoffitcornerskirtouter', same pivots as the soffit pieces
+	std::vector<int> soffitskirts[2];
+	// styles: kit files are named Side_Material[-STYLE]_Piece[-DETAIL]_Variant (Outer_CottageExterior-ARCH_Soffit_A).
+	// A piece with more than one STYLE version in the kit folder gives its group (side + piece, a corner shares its piece's
+	// group) a choice; loadlist swaps every kit file for the chosen style's version where there is one, and adds the
+	// _B, _C... variants of each file it loads. The basic (no STYLE) one is the default, else the first found.
+	std::map<std::string, std::string> kitfiles; // kit folder files: lower case name (no .fpe) -> name
+	std::string sKitDir;
+	std::map<std::string, std::vector<std::string>> stylegroups; // group -> its styles ("" the basic one first)
+	std::map<std::string, std::string> stylechoice; // group -> the chosen style
+	std::vector<std::string> masterstyles; // every style any group has
+	int iMasterStyle = 0; // into masterstyles, -1 when the groups were set one by one
+	// pieces found by name: role (lower side_piece, tags sorted) -> the kit files that fit it
+	std::map<std::string, std::vector<std::string>> kitroles;
+	std::map<std::string, std::vector<std::string>> materialgroups; // group -> materials, where the kit has more than one
+	std::map<std::string, std::string> materialchoice; // group -> the chosen material
+	// kit report: slots with no piece, kit pieces no slot uses, slots the kit file names itself
+	std::vector<std::string> kitmissing, kitunused, kitfromfile;
+	std::set<std::string> kitused; // lower side_mat_piece (tags sorted) of the pieces in use
 	// stair walls: the inner face of a wall all along one side of stairs; [short/long][left/right/either]
 	// (left = on your left walking up; the piece runs along its +X, so a long left one sits on the bottom cell,
 	// a long right one on the top cell). Kit 'tiletallstairwall[long][l|r]'
@@ -641,58 +668,415 @@ static int tilestitch_loadentity ( const char* pFile )
 
 static void tilestitch_loadlist ( const char* pList, std::vector<int>& out );
 
-// every style of a kit piece: the files beside it named prefix + CAPITALS + '_A.fpe' (the descriptor stripped from the given name)
-static void tilestitch_loadstyles ( const std::string& sGiven, const std::string& sDir, std::map<std::string, std::vector<int>>& out )
+static std::string tilestitch_lower ( std::string s )
 {
-	out.clear();
-	if ( sGiven.empty() ) return;
-	std::string sFile = sGiven.substr ( 0, sGiven.find ( '|' ) );
-	size_t slash = sFile.find_last_of ( "\\/" );
-	std::string sPath = slash != std::string::npos ? sFile.substr ( 0, slash + 1 ) : sDir;
-	std::string sName = slash != std::string::npos ? sFile.substr ( slash + 1 ) : sFile;
-	size_t us = sName.find_last_of ( '_' );
-	if ( us == std::string::npos ) { tilestitch_loadlist ( sGiven.c_str(), out[""] ); return; }
-	std::string sTail = sName.substr ( us ), sHead = sName.substr ( 0, us );
-	while ( sHead.size() > 1 && isupper ( (unsigned char)sHead.back() ) && isupper ( (unsigned char)sHead[sHead.size() - 2] ) ) sHead.pop_back();
-	if ( sHead.size() > 1 && isupper ( (unsigned char)sHead.back() ) && !isupper ( (unsigned char)sHead[sHead.size() - 2] ) && sHead != sName.substr ( 0, us ) ) sHead.pop_back();
+	for ( size_t i = 0; i < s.size(); i++ ) s[i] = (char)tolower ( (unsigned char)s[i] );
+	return s;
+}
+
+// Side_Material[-STYLE]_Piece_Variant (no folder, no .fpe) into its parts, false if not named that way
+static bool tilestitch_splitname ( const std::string& sName, std::string& sSide, std::string& sMat, std::string& sStyle, std::string& sPiece, std::string& sVar )
+{
+	size_t a = sName.find ( '_' ); if ( a == std::string::npos ) return false;
+	size_t b = sName.find ( '_', a + 1 ); if ( b == std::string::npos ) return false;
+	size_t c = sName.find ( '_', b + 1 ); if ( c == std::string::npos ) return false;
+	if ( sName.find ( '_', c + 1 ) != std::string::npos ) return false;
+	sSide = sName.substr ( 0, a );
+	std::string sSecond = sName.substr ( a + 1, b - a - 1 );
+	sPiece = sName.substr ( b + 1, c - b - 1 );
+	sVar = sName.substr ( c + 1 );
+	size_t h = sSecond.find ( '-' );
+	sMat = sSecond.substr ( 0, h );
+	sStyle = h == std::string::npos ? "" : sSecond.substr ( h + 1 );
+	return sSide.size() && sMat.size() && sPiece.size() && sVar.size();
+}
+
+// the style group of a piece: side + piece without its -DETAILs, a corner goes with its piece (a plain Corner with the Wall)
+static std::string tilestitch_stylegroup ( const std::string& sSide, const std::string& sPiece )
+{
+	std::string sStem = sPiece.substr ( 0, sPiece.find ( '-' ) );
+	if ( sStem == "Corner" ) sStem = "Wall";
+	else if ( sStem.size() > 6 && sStem.compare ( sStem.size() - 6, 6, "Corner" ) == 0 ) sStem = sStem.substr ( 0, sStem.size() - 6 );
+	if ( sStem.size() > 4 && sStem.compare ( sStem.size() - 4, 4, "Long" ) == 0 ) sStem = sStem.substr ( 0, sStem.size() - 4 );
+	return sSide + " " + sStem;
+}
+
+// a piece name with its -DETAILs in a fixed order, lower case (Stairs-WIDE-RAILR-RAILL = stairs-raill-railr-wide)
+static std::string tilestitch_normpiece ( const std::string& sPiece )
+{
+	std::vector<std::string> parts;
+	size_t start = 0;
+	while ( true )
+	{
+		size_t h = sPiece.find ( '-', start );
+		parts.push_back ( tilestitch_lower ( sPiece.substr ( start, h == std::string::npos ? std::string::npos : h - start ) ) );
+		if ( h == std::string::npos ) break;
+		start = h + 1;
+	}
+	std::sort ( parts.begin() + 1, parts.end() );
+	std::string r = parts[0];
+	for ( size_t i = 1; i < parts.size(); i++ ) r += "-" + parts[i];
+	return r;
+}
+
+// list the kit folder and find the pieces that come in more than one style
+static void tilestitch_scankit ( const std::string& sDir )
+{
+	g_TileStitch.sKitDir = sDir;
+	g_TileStitch.kitfiles.clear();
 	WIN32_FIND_DATAA fd;
-	std::string sSearch = std::string("entitybank\\") + sPath + sHead + "*" + sTail;
+	std::string sSearch = std::string("entitybank\\") + sDir + "*.fpe";
 	HANDLE h = FindFirstFileA ( sSearch.c_str(), &fd );
 	if ( h != INVALID_HANDLE_VALUE )
 	{
 		do
 		{
 			std::string sFound = fd.cFileName;
-			if ( sFound.size() < sHead.size() + sTail.size() ) continue;
-			std::string sMid = sFound.substr ( sHead.size(), sFound.size() - sHead.size() - sTail.size() );
-			bool bCaps = true;
-			for ( size_t i = 0; i < sMid.size(); i++ ) if ( !isupper ( (unsigned char)sMid[i] ) ) { bCaps = false; break; }
-			if ( !bCaps ) continue;
-			std::vector<int> list;
-			tilestitch_loadlist ( ( sPath + sFound ).c_str(), list );
-			if ( list.size() ) out[sMid] = list;
+			if ( sFound.size() > 4 ) sFound = sFound.substr ( 0, sFound.size() - 4 );
+			g_TileStitch.kitfiles[tilestitch_lower ( sFound )] = sFound;
 		} while ( FindNextFileA ( h, &fd ) );
 		FindClose ( h );
 	}
-	if ( out.empty() ) { std::vector<int> list; tilestitch_loadlist ( sGiven.c_str(), list ); if ( list.size() ) out[""] = list; }
+	// piece (side, material, piece, variant) -> its styles; a group offers the styles of its pieces that have more than one
+	std::map<std::string, std::set<std::string>> pieces;
+	std::map<std::string, std::string> piecegroup;
+	for ( auto it = g_TileStitch.kitfiles.begin(); it != g_TileStitch.kitfiles.end(); ++it )
+	{
+		std::string sSide, sMat, sStyle, sPiece, sVar;
+		if ( tilestitch_splitname ( it->second, sSide, sMat, sStyle, sPiece, sVar ) == false ) continue;
+		std::string sKey = tilestitch_lower ( sSide + "_" + sMat + "_" + sPiece + "_" + sVar );
+		pieces[sKey].insert ( sStyle );
+		piecegroup[sKey] = tilestitch_stylegroup ( sSide, sPiece );
+	}
+	std::map<std::string, std::set<std::string>> groups;
+	for ( auto it = pieces.begin(); it != pieces.end(); ++it )
+		if ( it->second.size() > 1 )
+			groups[piecegroup[it->first]].insert ( it->second.begin(), it->second.end() );
+	std::map<std::string, std::string> oldchoice = g_TileStitch.stylechoice;
+	g_TileStitch.stylegroups.clear();
+	g_TileStitch.stylechoice.clear();
+	std::set<std::string> all;
+	for ( auto it = groups.begin(); it != groups.end(); ++it )
+	{
+		std::vector<std::string>& v = g_TileStitch.stylegroups[it->first];
+		v.assign ( it->second.begin(), it->second.end() ); // "" sorts first
+		auto old = oldchoice.find ( it->first );
+		g_TileStitch.stylechoice[it->first] = ( old != oldchoice.end() && it->second.count ( old->second ) ) ? old->second : v[0];
+		all.insert ( it->second.begin(), it->second.end() );
+	}
+	g_TileStitch.masterstyles.assign ( all.begin(), all.end() );
+	if ( g_TileStitch.iMasterStyle >= (int)g_TileStitch.masterstyles.size() ) g_TileStitch.iMasterStyle = 0;
+	// every file under its role, and the materials of each group (the one with the most pieces first in line)
+	g_TileStitch.kitroles.clear();
+	std::map<std::string, std::map<std::string, int>> mats;
+	for ( auto it = g_TileStitch.kitfiles.begin(); it != g_TileStitch.kitfiles.end(); ++it )
+	{
+		std::string sSide, sMat, sStyle, sPiece, sVar;
+		if ( tilestitch_splitname ( it->second, sSide, sMat, sStyle, sPiece, sVar ) == false ) continue;
+		g_TileStitch.kitroles[tilestitch_lower ( sSide ) + "_" + tilestitch_normpiece ( sPiece )].push_back ( it->second );
+		mats[tilestitch_stylegroup ( sSide, sPiece )][sMat]++;
+	}
+	std::map<std::string, std::string> oldmat = g_TileStitch.materialchoice;
+	g_TileStitch.materialgroups.clear();
+	g_TileStitch.materialchoice.clear();
+	for ( auto it = mats.begin(); it != mats.end(); ++it )
+	{
+		std::string sBest;
+		int iBest = 0;
+		for ( auto m = it->second.begin(); m != it->second.end(); ++m ) if ( m->second > iBest ) { sBest = m->first; iBest = m->second; }
+		auto old = oldmat.find ( it->first );
+		g_TileStitch.materialchoice[it->first] = ( old != oldmat.end() && it->second.count ( old->second ) ) ? old->second : sBest;
+		if ( it->second.size() > 1 )
+			for ( auto m = it->second.begin(); m != it->second.end(); ++m ) g_TileStitch.materialgroups[it->first].push_back ( m->first );
+	}
 }
 
-// the chosen style of each header/soffit group into the lists the builder uses (else the basic one, else any)
-static void tilestitch_applystyles ( void )
+// the slots the kit can fill by itself: kit key -> Side_Piece (-DETAILs in any order), the material, style and
+// variant come from what is in the kit folder
+struct tilestitchslot { const char* pKey; const char* pRole; };
+static const tilestitchslot g_TileSlots[] =
 {
-	std::vector<int>* pLists[4][2] = { { &g_TileStitch.beams[0], &g_TileStitch.beams[1] }, { &g_TileStitch.beamcorners[0], &g_TileStitch.beamcorners[1] },
-		{ &g_TileStitch.soffits[0], &g_TileStitch.soffits[1] }, { &g_TileStitch.soffitcorners[0], &g_TileStitch.soffitcorners[1] } };
-	for ( int p = 0; p < 4; p++ )
-		for ( int k = 0; k < 2; k++ )
+	{ "tilefloor", "Inner_Floor" },
+	{ "tilewallinner", "Inner_Wall" },
+	{ "tilewallouter", "Outer_Wall" },
+	{ "tilefoundation", "Outer_Foundation" },
+	{ "tilecornerouter", "Outer_Corner" },
+	{ "tilebendinner", "Inner_Corner" },
+	{ "tiledoorinner", "Inner_Doorway" },
+	{ "tiledoorouter", "Outer_Doorway" },
+	{ "tiledoorinsert", "Outer_Door" },
+	{ "tilewindowinner", "Inner_WindowHole" },
+	{ "tilewindowouter", "Outer_WindowHole" },
+	{ "tilewindowinsert", "Outer_Window" },
+	{ "tiledoubledoorinner", "Inner_DoubleDoorway" },
+	{ "tiledoubledoorouter", "Outer_DoubleDoorway" },
+	{ "tiledoubledoorinsert", "Outer_DoubleDoor" },
+	{ "tileroofslopeouter", "Outer_RoofSlope" },
+	{ "tileroofslopeinner", "Inner_RoofSlope" },
+	{ "tileroofslopeeaveouter", "Outer_RoofSlope-EAVE" },
+	{ "tileroofslopeeaveinner", "Inner_RoofSlope-EAVE" },
+	{ "tileroofhipouter", "Outer_RoofHip" },
+	{ "tileroofhipinner", "Inner_RoofHip" },
+	{ "tileroofhipeaveouter", "Outer_RoofHip-EAVE" },
+	{ "tileroofhipeaveinner", "Inner_RoofHip-EAVE" },
+	{ "tileroofvalleyouter", "Outer_RoofValley" },
+	{ "tileroofvalleyinner", "Inner_RoofValley" },
+	{ "tileroofridgeouter", "Outer_RoofRidge" },
+	{ "tileroofridgeinner", "Inner_RoofRidge" },
+	{ "tileroofridgeeaveouter", "Outer_RoofRidge-EAVE" },
+	{ "tileroofridgeeaveinner", "Inner_RoofRidge-EAVE" },
+	{ "tileroofridgeendouter", "Outer_RoofRidgeEnd" },
+	{ "tileroofridgeendinner", "Inner_RoofRidgeEnd" },
+	{ "tileroofridgeendeaveouter", "Outer_RoofRidgeEnd-EAVE" },
+	{ "tileroofridgeendeaveinner", "Inner_RoofRidgeEnd-EAVE" },
+	{ "tileroofridgecornerouter", "Outer_RoofRidgeCorner" },
+	{ "tileroofridgecornerinner", "Inner_RoofRidgeCorner" },
+	{ "tileroofridgecornereaveouter", "Outer_RoofRidgeCorner-EAVE" },
+	{ "tileroofridgecornereaveinner", "Inner_RoofRidgeCorner-EAVE" },
+	{ "tileroofridgetouter", "Outer_RoofRidgeT" },
+	{ "tileroofridgetinner", "Inner_RoofRidgeT" },
+	{ "tileroofridgeteaveouter", "Outer_RoofRidgeT-EAVE" },
+	{ "tileroofridgeteaveinner", "Inner_RoofRidgeT-EAVE" },
+	{ "tileroofridgexouter", "Outer_RoofRidgeX" },
+	{ "tileroofridgexinner", "Inner_RoofRidgeX" },
+	{ "tileroofpeakouter", "Outer_RoofPeak" },
+	{ "tileroofpeakinner", "Inner_RoofPeak" },
+	{ "tileroofpeakeaveouter", "Outer_RoofPeak-EAVE" },
+	{ "tileroofpeakeaveinner", "Inner_RoofPeak-EAVE" },
+	{ "tileroofsaddleouter", "Outer_RoofSaddle" },
+	{ "tileroofsaddleinner", "Inner_RoofSaddle" },
+	{ "tileroofjoinsideouter", "Outer_RoofSlopeJoinSide" },
+	{ "tileroofjoinsideinner", "Inner_RoofSlopeJoinSide" },
+	{ "tileroofjoinleftouter", "Outer_RoofSlopeJoinEndLeft" },
+	{ "tileroofjoinleftinner", "Inner_RoofSlopeJoinEndLeft" },
+	{ "tileroofjoinlefteaveouter", "Outer_RoofSlopeJoinEndLeft-EAVE" },
+	{ "tileroofjoinlefteaveinner", "Inner_RoofSlopeJoinEndLeft-EAVE" },
+	{ "tileroofjoinrightouter", "Outer_RoofSlopeJoinEndRight" },
+	{ "tileroofjoinrightinner", "Inner_RoofSlopeJoinEndRight" },
+	{ "tileroofjoinrighteaveouter", "Outer_RoofSlopeJoinEndRight-EAVE" },
+	{ "tileroofjoinrighteaveinner", "Inner_RoofSlopeJoinEndRight-EAVE" },
+	{ "tileroofgableleftouter", "Outer_GableLeft" },
+	{ "tileroofgableleftinner", "Inner_GableLeft" },
+	{ "tileroofgablepeakouter", "Outer_GablePeak" },
+	{ "tileroofgablepeakinner", "Inner_GablePeak" },
+	{ "tileroofgablerightouter", "Outer_GableRight" },
+	{ "tileroofgablerightinner", "Inner_GableRight" },
+	{ "tiletallgableleftlowerinner", "Inner_GableLeft-LOWER" },
+	{ "tiletallgableleftlowerouter", "Outer_GableLeft-LOWER" },
+	{ "tiletallgableleftmidinner", "Inner_GableLeft-MID" },
+	{ "tiletallgableleftmidouter", "Outer_GableLeft-MID" },
+	{ "tiletallgableleftupperinner", "Inner_GableLeft-UPPER" },
+	{ "tiletallgableleftupperouter", "Outer_GableLeft-UPPER" },
+	{ "tiletallgablepeaklowerinner", "Inner_GablePeak-LOWER" },
+	{ "tiletallgablepeaklowerouter", "Outer_GablePeak-LOWER" },
+	{ "tiletallgablepeakmidinner", "Inner_GablePeak-MID" },
+	{ "tiletallgablepeakmidouter", "Outer_GablePeak-MID" },
+	{ "tiletallgablepeakupperinner", "Inner_GablePeak-UPPER" },
+	{ "tiletallgablepeakupperouter", "Outer_GablePeak-UPPER" },
+	{ "tiletallgablerightlowerinner", "Inner_GableRight-LOWER" },
+	{ "tiletallgablerightlowerouter", "Outer_GableRight-LOWER" },
+	{ "tiletallgablerightmidinner", "Inner_GableRight-MID" },
+	{ "tiletallgablerightmidouter", "Outer_GableRight-MID" },
+	{ "tiletallgablerightupperinner", "Inner_GableRight-UPPER" },
+	{ "tiletallgablerightupperouter", "Outer_GableRight-UPPER" },
+	{ "tileroofslopevergelouter", "Outer_RoofSlope-VERGEL" },
+	{ "tileroofslopevergeleaveouter", "Outer_RoofSlope-EAVE-VERGEL" },
+	{ "tileroofslopevergerouter", "Outer_RoofSlope-VERGER" },
+	{ "tileroofslopevergereaveouter", "Outer_RoofSlope-EAVE-VERGER" },
+	{ "tileroofslopevergelvergerouter", "Outer_RoofSlope-VERGEL-VERGER" },
+	{ "tileroofslopevergelvergereaveouter", "Outer_RoofSlope-EAVE-VERGEL-VERGER" },
+	{ "tileroofridgevergelouter", "Outer_RoofRidge-VERGEL" },
+	{ "tileroofridgevergeleaveouter", "Outer_RoofRidge-EAVE-VERGEL" },
+	{ "tileroofridgevergerouter", "Outer_RoofRidge-VERGER" },
+	{ "tileroofridgevergereaveouter", "Outer_RoofRidge-EAVE-VERGER" },
+	{ "tileroofridgevergelvergerouter", "Outer_RoofRidge-VERGEL-VERGER" },
+	{ "tileroofridgevergelvergereaveouter", "Outer_RoofRidge-EAVE-VERGEL-VERGER" },
+	{ "tileroofvalleyvergelouter", "Outer_RoofValley-VERGEL" },
+	{ "tileroofvalleyvergerouter", "Outer_RoofValley-VERGER" },
+	{ "tileroofvalleyvergelvergerouter", "Outer_RoofValley-VERGEL-VERGER" },
+	{ "tiletallinvleftplaininner", "Inner_GableLeftInverse" },
+	{ "tiletallinvleftplainouter", "Outer_GableLeftInverse" },
+	{ "tiletallinvleftlowerinner", "Inner_GableLeftInverse-LOWER" },
+	{ "tiletallinvleftlowerouter", "Outer_GableLeftInverse-LOWER" },
+	{ "tiletallinvleftmidinner", "Inner_GableLeftInverse-MID" },
+	{ "tiletallinvleftmidouter", "Outer_GableLeftInverse-MID" },
+	{ "tiletallinvleftupperinner", "Inner_GableLeftInverse-UPPER" },
+	{ "tiletallinvleftupperouter", "Outer_GableLeftInverse-UPPER" },
+	{ "tiletallinvpeakplaininner", "Inner_GablePeakInverse" },
+	{ "tiletallinvpeakplainouter", "Outer_GablePeakInverse" },
+	{ "tiletallinvpeaklowerinner", "Inner_GablePeakInverse-LOWER" },
+	{ "tiletallinvpeaklowerouter", "Outer_GablePeakInverse-LOWER" },
+	{ "tiletallinvpeakmidinner", "Inner_GablePeakInverse-MID" },
+	{ "tiletallinvpeakmidouter", "Outer_GablePeakInverse-MID" },
+	{ "tiletallinvpeakupperinner", "Inner_GablePeakInverse-UPPER" },
+	{ "tiletallinvpeakupperouter", "Outer_GablePeakInverse-UPPER" },
+	{ "tiletallinvrightplaininner", "Inner_GableRightInverse" },
+	{ "tiletallinvrightplainouter", "Outer_GableRightInverse" },
+	{ "tiletallinvrightlowerinner", "Inner_GableRightInverse-LOWER" },
+	{ "tiletallinvrightlowerouter", "Outer_GableRightInverse-LOWER" },
+	{ "tiletallinvrightmidinner", "Inner_GableRightInverse-MID" },
+	{ "tiletallinvrightmidouter", "Outer_GableRightInverse-MID" },
+	{ "tiletallinvrightupperinner", "Inner_GableRightInverse-UPPER" },
+	{ "tiletallinvrightupperouter", "Outer_GableRightInverse-UPPER" },
+	{ "tiletallwalllowerinner", "Inner_Wall-LOWER" },
+	{ "tiletallwalllowerouter", "Outer_Wall-LOWER" },
+	{ "tiletallcornerlowerouter", "Outer_Corner-LOWER" },
+	{ "tiletallbendlowerinner", "Inner_Corner-LOWER" },
+	{ "tiletallwindowlowerinner", "Inner_WindowHole-LOWER" },
+	{ "tiletallwindowlowerouter", "Outer_WindowHole-LOWER" },
+	{ "tiletallwallmidinner", "Inner_Wall-MID" },
+	{ "tiletallwallmidouter", "Outer_Wall-MID" },
+	{ "tiletallcornermidouter", "Outer_Corner-MID" },
+	{ "tiletallbendmidinner", "Inner_Corner-MID" },
+	{ "tiletallwindowmidinner", "Inner_WindowHole-MID" },
+	{ "tiletallwindowmidouter", "Outer_WindowHole-MID" },
+	{ "tiletallwallupperinner", "Inner_Wall-UPPER" },
+	{ "tiletallwallupperouter", "Outer_Wall-UPPER" },
+	{ "tiletallcornerupperouter", "Outer_Corner-UPPER" },
+	{ "tiletallbendupperinner", "Inner_Corner-UPPER" },
+	{ "tiletallwindowupperinner", "Inner_WindowHole-UPPER" },
+	{ "tiletallwindowupperouter", "Outer_WindowHole-UPPER" },
+	{ "tiletalldoorlowerinner", "Inner_Doorway-LOWER" },
+	{ "tiletalldoorlowerouter", "Outer_Doorway-LOWER" },
+	{ "tiletalldoubledoorlowerinner", "Inner_DoubleDoorway-LOWER" },
+	{ "tiletalldoubledoorlowerouter", "Outer_DoubleDoorway-LOWER" },
+	{ "tiletallwallskirtouter", "Outer_Wall-SKIRT" },
+	{ "tiletallcornerskirtouter", "Outer_Corner-SKIRT" },
+	{ "tiletallstairs", "Inner_Stairs-WIDE" },
+	{ "tiletallstairslong", "Inner_StairsLong-WIDE" },
+	{ "tiletallstairsnarrow", "Inner_Stairs-NARROW" },
+	{ "tiletallstairsnarrowraill", "Inner_Stairs-NARROW-RAILL" },
+	{ "tiletallstairsnarrowrailr", "Inner_Stairs-NARROW-RAILR" },
+	{ "tiletallstairsnarrowrailrraill", "Inner_Stairs-NARROW-RAILL-RAILR" },
+	{ "tiletallstairswide", "Inner_Stairs-WIDE" },
+	{ "tiletallstairswideraill", "Inner_Stairs-RAILL-WIDE" },
+	{ "tiletallstairswiderailr", "Inner_Stairs-RAILR-WIDE" },
+	{ "tiletallstairswiderailrraill", "Inner_Stairs-RAILL-RAILR-WIDE" },
+	{ "tiletallstairslongnarrow", "Inner_StairsLong-NARROW" },
+	{ "tiletallstairslongnarrowraill", "Inner_StairsLong-NARROW-RAILL" },
+	{ "tiletallstairslongnarrowrailr", "Inner_StairsLong-NARROW-RAILR" },
+	{ "tiletallstairslongnarrowrailrraill", "Inner_StairsLong-NARROW-RAILL-RAILR" },
+	{ "tiletallstairslongwide", "Inner_StairsLong-WIDE" },
+	{ "tiletallstairslongwideraill", "Inner_StairsLong-RAILL-WIDE" },
+	{ "tiletallstairslongwiderailr", "Inner_StairsLong-RAILR-WIDE" },
+	{ "tiletallstairslongwiderailrraill", "Inner_StairsLong-RAILL-RAILR-WIDE" },
+	{ "tiletallceiling", "Inner_Ceiling" },
+	{ "tiletallrailing", "Inner_Railing" },
+	{ "tiletallrailingcorner", "Inner_RailingCorner" },
+	{ "tiletallflooredge", "Inner_FloorEdge" },
+	{ "tiletallflooredgecorner", "Inner_FloorEdgeCorner" },
+	{ "tiletallflooredgestopl", "Inner_FloorEdge-STOPL" },
+	{ "tiletallflooredgestopr", "Inner_FloorEdge-STOPR" },
+	{ "tiletallflooredgestoplr", "Inner_FloorEdge-STOPL-STOPR" },
+	{ "tiletallinnerdoorinsert", "Inner_Door" },
+	{ "tiletallinnerwindowinsert", "Inner_Window" },
+	{ "tiletallinnerdoubledoorinsert", "Inner_DoubleDoor" },
+	{ "tiletallheaderouter", "Outer_Header" },
+	{ "tiletallheadercornerouter", "Outer_HeaderCorner" },
+	{ "tiletallsoffitouter", "Outer_Soffit" },
+	{ "tiletallsoffitcornerouter", "Outer_SoffitCorner" },
+	{ "tiletallsoffitskirtouter", "Outer_Soffit-SKIRT" },
+	{ "tiletallheaderskirtouter", "Outer_Header-SKIRT" },
+	{ "tiletallheadercornerskirtouter", "Outer_HeaderCorner-SKIRT" },
+	{ "tiletallflooredgestair", "Inner_FloorEdgeStair" },
+	{ "tiletallflooredgestaircornerl", "Inner_FloorEdgeStair-CORNERL" },
+	{ "tiletallflooredgestaircornerr", "Inner_FloorEdgeStair-CORNERR" },
+	{ "tiletallflooredgestaircornerlcornerr", "Inner_FloorEdgeStair-CORNERL-CORNERR" },
+	{ "tiletallflooredgestairstopl", "Inner_FloorEdgeStair-STOPL" },
+	{ "tiletallflooredgestaircornerrstopl", "Inner_FloorEdgeStair-CORNERR-STOPL" },
+	{ "tiletallflooredgestairstopr", "Inner_FloorEdgeStair-STOPR" },
+	{ "tiletallflooredgestaircornerlstopr", "Inner_FloorEdgeStair-CORNERL-STOPR" },
+	{ "tiletallflooredgestairstoplstopr", "Inner_FloorEdgeStair-STOPL-STOPR" },
+	{ "tiletallstairsnarrowleft", "Inner_Stairs-NARROW-LEFT" },
+	{ "tiletallstairsnarrowleftraill", "Inner_Stairs-NARROW-LEFT-RAILL" },
+	{ "tiletallstairsnarrowleftrailr", "Inner_Stairs-NARROW-LEFT-RAILR" },
+	{ "tiletallstairsnarrowleftrailrraill", "Inner_Stairs-NARROW-LEFT-RAILL-RAILR" },
+	{ "tiletallstairsnarrowright", "Inner_Stairs-NARROW-RIGHT" },
+	{ "tiletallstairsnarrowrightraill", "Inner_Stairs-NARROW-RIGHT-RAILL" },
+	{ "tiletallstairsnarrowrightrailr", "Inner_Stairs-NARROW-RIGHT-RAILR" },
+	{ "tiletallstairsnarrowrightrailrraill", "Inner_Stairs-NARROW-RIGHT-RAILL-RAILR" },
+	{ "tiletallstairslongnarrowleft", "Inner_StairsLong-NARROW-LEFT" },
+	{ "tiletallstairslongnarrowleftraill", "Inner_StairsLong-NARROW-LEFT-RAILL" },
+	{ "tiletallstairslongnarrowleftrailr", "Inner_StairsLong-NARROW-LEFT-RAILR" },
+	{ "tiletallstairslongnarrowleftrailrraill", "Inner_StairsLong-NARROW-LEFT-RAILL-RAILR" },
+	{ "tiletallstairslongnarrowright", "Inner_StairsLong-NARROW-RIGHT" },
+	{ "tiletallstairslongnarrowrightraill", "Inner_StairsLong-NARROW-RIGHT-RAILL" },
+	{ "tiletallstairslongnarrowrightrailr", "Inner_StairsLong-NARROW-RIGHT-RAILR" },
+	{ "tiletallstairslongnarrowrightrailrraill", "Inner_StairsLong-NARROW-RIGHT-RAILL-RAILR" },
+	{ "tiletallflooredgestairleft", "Inner_FloorEdgeStair-LEFT" },
+	{ "tiletallflooredgestairleftcornerl", "Inner_FloorEdgeStair-LEFT-CORNERL" },
+	{ "tiletallflooredgestairleftstopl", "Inner_FloorEdgeStair-LEFT-STOPL" },
+	{ "tiletallflooredgestairright", "Inner_FloorEdgeStair-RIGHT" },
+	{ "tiletallflooredgestairrightcornerr", "Inner_FloorEdgeStair-RIGHT-CORNERR" },
+	{ "tiletallflooredgestairrightstopr", "Inner_FloorEdgeStair-RIGHT-STOPR" },
+	{ "tiletallsoffitcornerskirtouter", "Outer_SoffitCorner-SKIRT" },
+	{ "tiletallheaderinner", "Inner_Header" },
+	{ "tiletallheadercornerinner", "Inner_HeaderCorner" },
+	{ "tiletallsoffitinner", "Inner_Soffit" },
+	{ "tiletallsoffitcornerinner", "Inner_SoffitCorner" },
+	{ "tiletallstairwalllowermidl", "Inner_StairWall-LEFT-LOWERMID" },
+	{ "tiletallstairwalllowermidr", "Inner_StairWall-LOWERMID-RIGHT" },
+	{ "tiletallstairwalllowerupperl", "Inner_StairWall-LEFT-LOWERUPPER" },
+	{ "tiletallstairwalllowerupperr", "Inner_StairWall-LOWERUPPER-RIGHT" },
+	{ "tiletallstairwalllonglowermidl", "Inner_StairWallLong-LEFT-LOWERMID" },
+	{ "tiletallstairwalllonglowermidr", "Inner_StairWallLong-LOWERMID-RIGHT" },
+	{ "tiletallstairwalllonglowerupperl", "Inner_StairWallLong-LEFT-LOWERUPPER" },
+	{ "tiletallstairwalllonglowerupperr", "Inner_StairWallLong-LOWERUPPER-RIGHT" },
+};
+
+// the kit file for a slot, from the pieces in the kit folder: the chosen material, the basic style, the first variant
+static std::string tilestitch_autoslot ( const std::string& sKey )
+{
+	const char* pRole = NULL;
+	for ( size_t i = 0; i < sizeof(g_TileSlots) / sizeof(g_TileSlots[0]) && pRole == NULL; i++ ) if ( sKey == g_TileSlots[i].pKey ) pRole = g_TileSlots[i].pRole;
+	if ( pRole == NULL ) return "";
+	std::string sRole = pRole;
+	size_t u = sRole.find ( '_' );
+	auto it = g_TileStitch.kitroles.find ( tilestitch_lower ( sRole.substr ( 0, u ) ) + "_" + tilestitch_normpiece ( sRole.substr ( u + 1 ) ) );
+	if ( it == g_TileStitch.kitroles.end() ) return "";
+	std::string sBest;
+	int iBest = -1;
+	for ( size_t i = 0; i < it->second.size(); i++ )
+	{
+		std::string sSide, sMat, sStyle, sPiece, sVar;
+		tilestitch_splitname ( it->second[i], sSide, sMat, sStyle, sPiece, sVar );
+		int iScore = ( g_TileStitch.materialchoice[tilestitch_stylegroup ( sSide, sPiece )] == sMat ? 2 : 0 ) + ( sStyle.empty() ? 1 : 0 );
+		if ( iScore > iBest || ( iScore == iBest && tilestitch_lower ( it->second[i] ) < tilestitch_lower ( sBest ) ) ) { sBest = it->second[i]; iBest = iScore; }
+	}
+	return g_TileStitch.sKitDir + sBest + ".fpe";
+}
+
+// a kit file swapped for its group's chosen style (when the kit has that version), then it and its _B, _C... variants
+static void tilestitch_kitvariants ( const std::string& sEntry, std::vector<std::string>& out )
+{
+	out.clear();
+	size_t slash = sEntry.find_last_of ( "\\/" );
+	std::string sPath = slash != std::string::npos ? sEntry.substr ( 0, slash + 1 ) : "";
+	std::string sName = slash != std::string::npos ? sEntry.substr ( slash + 1 ) : sEntry;
+	if ( sName.size() > 4 && tilestitch_lower ( sName.substr ( sName.size() - 4 ) ) == ".fpe" ) sName = sName.substr ( 0, sName.size() - 4 );
+	std::string sSide, sMat, sStyle, sPiece, sVar;
+	if ( g_TileStitch.kitfiles.empty() || tilestitch_lower ( sPath ) != tilestitch_lower ( g_TileStitch.sKitDir )
+	  || tilestitch_splitname ( sName, sSide, sMat, sStyle, sPiece, sVar ) == false ) { out.push_back ( sEntry ); return; }
+	auto choice = g_TileStitch.stylechoice.find ( tilestitch_stylegroup ( sSide, sPiece ) );
+	if ( choice != g_TileStitch.stylechoice.end() && choice->second != sStyle )
+	{
+		std::string sTry = sSide + "_" + sMat + ( choice->second.empty() ? "" : "-" + choice->second ) + "_" + sPiece + "_" + sVar;
+		if ( g_TileStitch.kitfiles.count ( tilestitch_lower ( sTry ) ) ) sStyle = choice->second;
+	}
+	std::string sHead = sSide + "_" + sMat + ( sStyle.empty() ? "" : "-" + sStyle ) + "_" + sPiece + "_";
+	if ( sVar.size() == 1 && isupper ( (unsigned char)sVar[0] ) )
+	{
+		for ( char c = 'A'; c <= 'Z'; c++ )
 		{
-			int g = ( p / 2 ) * 2 + k;
-			const std::map<std::string, std::vector<int>>& v = g_TileStitch.stylevariants[p][k];
-			std::string sStyle = g_TileStitch.iStyle[g] < (int)g_TileStitch.stylenames[g].size() ? g_TileStitch.stylenames[g][g_TileStitch.iStyle[g]] : "";
-			auto it = v.find ( sStyle );
-			if ( it == v.end() ) it = v.find ( "" );
-			if ( it == v.end() ) it = v.begin();
-			if ( it == v.end() ) pLists[p][k]->clear(); else *pLists[p][k] = it->second;
+			auto it = g_TileStitch.kitfiles.find ( tilestitch_lower ( sHead + c ) );
+			if ( it != g_TileStitch.kitfiles.end() ) out.push_back ( sPath + it->second + ".fpe" );
 		}
+	}
+	if ( out.empty() )
+	{
+		auto it = g_TileStitch.kitfiles.find ( tilestitch_lower ( sHead + sVar ) );
+		out.push_back ( it != g_TileStitch.kitfiles.end() ? sPath + it->second + ".fpe" : sEntry );
+	}
 }
 
 // load every 'a.fpe|b.fpe' entry of a list, a random pool FPE adds all its members
@@ -707,8 +1091,12 @@ static void tilestitch_loadlist ( const char* pList, std::vector<int>& out )
 		if ( end == std::string::npos ) end = sList.size();
 		if ( end > start )
 		{
-			int iEntID = tilestitch_loadentity ( sList.substr(start, end - start).c_str() );
-			if ( iEntID > 0 )
+			std::vector<std::string> files;
+			tilestitch_kitvariants ( sList.substr(start, end - start), files );
+			for ( size_t f = 0; f < files.size(); f++ )
+			{
+			int iEntID = tilestitch_loadentity ( files[f].c_str() );
+			if ( iEntID > 0 && std::find ( out.begin(), out.end(), iEntID ) == out.end() )
 			{
 				if ( Len(t.entityprofile[iEntID].randompool_s.Get()) > 0 )
 				{
@@ -724,6 +1112,7 @@ static void tilestitch_loadlist ( const char* pList, std::vector<int>& out )
 				{
 					out.push_back ( iEntID );
 				}
+			}
 			}
 		}
 		start = end + 1;
@@ -936,19 +1325,47 @@ static bool tilestitch_inwallat ( int x, int z, int s )
 	return g_TileStitch.inwalls.count ( tilestitch_inwallkey ( x, z, s ) ) > 0;
 }
 
-// the stair piece list for stairs at start with value v: rails on the sides with no wall beside every cell of the stairs
-static const std::vector<int>& tilestitch_stairlist ( long long start, int v )
+// whether stairs at start with value v have a wall (or no cell) beside every one of their cells, on their left and right
+static void tilestitch_stairwalls ( const std::set<long long>& cells, const std::set<std::pair<long long,int>>& inwalls, long long start, int v, bool& bWallL, bool& bWallR )
 {
-	int iLong = ( v & 4 ) ? 1 : 0, iWide = ( v & 8 ) ? 1 : 0, d = v % 4, l = ( d + 3 ) % 4, r = ( d + 1 ) % 4;
-	bool bWallL = true, bWallR = true;
+	int d = v % 4, l = ( d + 3 ) % 4, r = ( d + 1 ) % 4;
+	bWallL = true; bWallR = true;
 	for ( int i = 0; i < tilestitch_stairlen ( v ); i++ )
 	{
 		long long k = tilestitch_staircell ( start, v, i );
 		int x = tilestitch_keyx ( k ), z = tilestitch_keyz ( k );
-		if ( tilestitch_has ( x + g_iTileSideDX[l], z + g_iTileSideDZ[l] ) && !tilestitch_inwallat ( x, z, l ) ) bWallL = false;
-		if ( tilestitch_has ( x + g_iTileSideDX[r], z + g_iTileSideDZ[r] ) && !tilestitch_inwallat ( x, z, r ) ) bWallR = false;
+		if ( cells.count ( tilestitch_key ( x + g_iTileSideDX[l], z + g_iTileSideDZ[l] ) ) && !inwalls.count ( tilestitch_inwallkey ( x, z, l ) ) ) bWallL = false;
+		if ( cells.count ( tilestitch_key ( x + g_iTileSideDX[r], z + g_iTileSideDZ[r] ) ) && !inwalls.count ( tilestitch_inwallkey ( x, z, r ) ) ) bWallR = false;
 	}
+}
+// narrow stairs with a wall on one side only sit against it: 1 left, 2 right, 0 centred (when the kit has those pieces)
+static int tilestitch_stairshift ( int v, bool bWallL, bool bWallR )
+{
+	if ( v & 8 ) return 0;
+	int iLong = ( v & 4 ) ? 1 : 0;
+	if ( bWallL && !bWallR && g_TileStitch.stairside[iLong][0][0].size() + g_TileStitch.stairside[iLong][0][2].size() > 0 ) return 1;
+	if ( bWallR && !bWallL && g_TileStitch.stairside[iLong][1][0].size() + g_TileStitch.stairside[iLong][1][1].size() > 0 ) return 2;
+	return 0;
+}
+
+// the stair piece list for stairs at start with value v: rails on the sides with no wall beside every cell of the stairs.
+// Narrow stairs against one wall use the -LEFT / -RIGHT pieces; squeezed between two walls they stay centred with
+// both rails (when the kit has the -LEFT / -RIGHT pieces)
+static const std::vector<int>& tilestitch_stairlist ( long long start, int v )
+{
+	int iLong = ( v & 4 ) ? 1 : 0, iWide = ( v & 8 ) ? 1 : 0;
+	bool bWallL, bWallR;
+	tilestitch_stairwalls ( g_TileStitch.cells, g_TileStitch.inwalls, start, v, bWallL, bWallR );
 	int iRails = ( bWallL ? 0 : 1 ) + ( bWallR ? 0 : 2 );
+	int iShift = tilestitch_stairshift ( v, bWallL, bWallR );
+	if ( iShift )
+	{
+		const std::vector<int>* ps = &g_TileStitch.stairside[iLong][iShift - 1][iRails];
+		if ( ps->empty() ) ps = &g_TileStitch.stairside[iLong][iShift - 1][0];
+		if ( ps->size() ) return *ps;
+	}
+	bool bSideKit = g_TileStitch.stairside[iLong][0][0].size() + g_TileStitch.stairside[iLong][1][0].size() > 0;
+	if ( !iWide && bWallL && bWallR && bSideKit ) iRails = 3;
 	const std::vector<int>* p = &g_TileStitch.stairset[iLong][iWide][iRails];
 	if ( p->empty() ) p = &g_TileStitch.stairset[iLong][iWide][0];
 	if ( p->empty() ) p = &g_TileStitch.stairset[iLong][1 - iWide][iRails];
@@ -956,6 +1373,29 @@ static const std::vector<int>& tilestitch_stairlist ( long long start, int v )
 	if ( p->empty() ) p = &g_TileStitch.stairpieces[iLong];
 	if ( p->empty() ) p = &g_TileStitch.stairpieces[1 - iLong];
 	return *p;
+}
+
+// the storey below has stairs in this cell with a stair wall on side s: that piece reaches up through this storey,
+// so this storey puts no inner wall face there
+static bool tilestitch_stairwallbelow ( int x, int z, int s )
+{
+	auto it = g_TileStitch.levels.find ( g_TileStitch.iLevel - 1 );
+	if ( it == g_TileStitch.levels.end() ) return false;
+	const tilestitchlevel& lv = it->second;
+	long long key = tilestitch_key ( x, z ), st;
+	int v;
+	if ( tilestitch_stairat ( lv.stairs, key, &st, &v ) == false ) return false;
+	int d = v % 4, l = ( d + 3 ) % 4, r = ( d + 1 ) % 4;
+	if ( s != l && s != r ) return false;
+	for ( int i = 0; i < tilestitch_stairlen ( v ); i++ )
+	{
+		long long k = tilestitch_staircell ( st, v, i );
+		int cx = tilestitch_keyx ( k ), cz = tilestitch_keyz ( k );
+		if ( lv.cells.count ( tilestitch_key ( cx + g_iTileSideDX[s], cz + g_iTileSideDZ[s] ) ) && lv.inwalls.count ( tilestitch_inwallkey ( cx, cz, s ) ) == 0 ) return false;
+	}
+	int iLong = ( v & 4 ) ? 1 : 0;
+	for ( int a = 0; a < 3; a++ ) for ( int b = 0; b < 3; b++ ) if ( g_TileStitch.stairwalls[iLong][a][b].size() ) return true;
+	return false;
 }
 
 // the inner face of the wall on side s of cell x,z when it runs all along one side of stairs: 0 = not (plain wall),
@@ -1014,6 +1454,12 @@ static int tilestitch_tallpos ( int x, int z, int s, bool bOuter = false )
 	}
 	// a header below only carries the inner skin on when this cell is open to the storey below (no floor)
 	if ( s >= 0 && !bBelow && ( bOuter || g_TileStitch.voids.count ( k ) ) && tilestitch_header ( x, z, s ) ) bBelow = true;
+	// an overhang (the storey below has no cell here): the outer soffit under it carries the outer skin on up
+	if ( bOuter && !bBelow && g_TileStitch.soffits[1].size() )
+	{
+		auto it = g_TileStitch.levels.find ( g_TileStitch.iLevel - 1 );
+		if ( it != g_TileStitch.levels.end() && it->second.cells.size() && it->second.cells.count ( k ) == 0 ) bBelow = true;
+	}
 	auto up = g_TileStitch.levels.find ( g_TileStitch.iLevel + 1 );
 	if ( up != g_TileStitch.levels.end() && ( bOuter || up->second.voids.count ( k ) ) ) bAbove = wallat ( up->second );
 	// the top wall under a gable: the room carries on up into the gable
@@ -1178,29 +1624,88 @@ static void tilestitch_buildcell ( int x, int z )
 			if ( tilestitch_has ( x + g_iTileSideDX[v], z + g_iTileSideDZ[v] ) || tilestitch_has ( x + g_iTileSideDX[s2], z + g_iTileSideDZ[s2] ) ) continue;
 			for ( int k = 0; k < 2; k++ )
 				if ( g_TileStitch.soffitcorners[k].size() ) { tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.soffitcorners[k], x, z, 660 + v + k * 1000 ), cx, cy, cz, v * 90.0f ); bCorner = true; }
+			if ( g_TileStitch.soffitcorners[1].size() && g_TileStitch.bSkirt && g_TileStitch.iLevel == 1 ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.soffitskirts[1], x, z, 670 + v ), cx, cy - fSize, cz, v * 90.0f );
 		}
 		// a soffit along each outside edge (+Z edge like walls), unless a corner piece took the cell
 		if ( !bCorner )
 			for ( int s = 0; s < 4; s++ )
 				if ( !tilestitch_has ( x + g_iTileSideDX[s], z + g_iTileSideDZ[s] ) )
+				{
 					for ( int k = 0; k < 2; k++ ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.soffits[k], x, z, 3 + s * 10 + k * 1000 ), cx, cy, cz, s * 90.0f );
+					if ( g_TileStitch.bSkirt && g_TileStitch.iLevel == 1 ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.soffitskirts[0], x, z, 675 + s ), cx, cy - fSize, cz, s * 90.0f );
+				}
 	}
 	if ( bFloored && g_TileStitch.iLevel > 0 )
 	{
 		// railings where this floor's edge drops into a tall room (a cell beside it with no floor) or a stairwell,
 		// except where the stairs arrive
-		bool bRail[4];
+		bool bRail[4], bArriveNarrow[4];
+		int iArriveShift[4];
 		for ( int s = 0; s < 4; s++ )
 		{
+			bArriveNarrow[s] = false;
+			iArriveShift[s] = 0;
 			long long n = tilestitch_key ( x + g_iTileSideDX[s], z + g_iTileSideDZ[s] ), st;
 			int sv;
 			bool bNWell = pStairsBelow && tilestitch_wellat ( *pStairsBelow, n, &st, &sv );
 			bRail[s] = g_TileStitch.cells.count ( n ) && ( g_TileStitch.voids.count ( n ) || bNWell );
-			if ( bNWell && n == tilestitch_staircell ( st, sv, tilestitch_stairlen ( sv ) - 1 ) && key == tilestitch_staircell ( st, sv, tilestitch_stairlen ( sv ) ) ) bRail[s] = false;
+			if ( bNWell && n == tilestitch_staircell ( st, sv, tilestitch_stairlen ( sv ) - 1 ) && key == tilestitch_staircell ( st, sv, tilestitch_stairlen ( sv ) ) ) {
+				bRail[s] = false;
+				bArriveNarrow[s] = ( sv & 8 ) == 0;
+				bool bWallL, bWallR;
+				tilestitch_stairwalls ( itBelow->second.cells, itBelow->second.inwalls, st, sv, bWallL, bWallR );
+				iArriveShift[s] = tilestitch_stairshift ( sv, bWallL, bWallR );
+			}
 			if ( bRail[s] ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.railings[0], x, z, 600 + s ), cx, cy, cz, s * 90.0f );
 		}
 		for ( int v = 0; v < 4; v++ )
 			if ( bRail[v] && bRail[(v + 1) % 4] ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.railings[1], x, z, 610 + v ), cx, cy, cz, v * 90.0f );
+		// floor edge fascia on the same edges; a run that ends at a wall below (no cell past the drop, or an
+		// inside wall there on this storey or the one below) gets an end-stop. Seen from the drop, side s+1 is
+		// on the right and side s+3 on the left
+		auto itBelowEdge = g_TileStitch.levels.find ( g_TileStitch.iLevel - 1 );
+		for ( int s = 0; s < 4; s++ )
+		{
+			if ( !bRail[s] && !bArriveNarrow[s] ) continue;
+			bool bStop[2];
+			for ( int e = 0; e < 2; e++ )
+			{
+				int se = ( s + 1 + e * 2 ) % 4;
+				int nx = x + g_iTileSideDX[s], nz = z + g_iTileSideDZ[s];
+				std::pair<long long,int> wk = tilestitch_inwallkey ( nx, nz, se );
+				bStop[e] = !bRail[se] && ( !g_TileStitch.cells.count ( tilestitch_key ( nx + g_iTileSideDX[se], nz + g_iTileSideDZ[se] ) )
+					|| g_TileStitch.inwalls.count ( wk ) || ( itBelowEdge != g_TileStitch.levels.end() && itBelowEdge->second.inwalls.count ( wk ) ) );
+			}
+			if ( bArriveNarrow[s] )
+			{
+				// narrow stairs against a wall: the fascia covers the open half, its far end corners onto an open side
+				// or stops at a wall (stairs on the left leave the left half of the edge open, seen from the drop)
+				if ( iArriveShift[s] )
+				{
+					int iSide = iArriveShift[s] - 1;
+					bool bCornerEnd = iSide == 0 ? bRail[(s + 3) % 4] : bRail[(s + 1) % 4];
+					bool bStopEnd = iSide == 0 ? bStop[1] : bStop[0];
+					int iEnd = bCornerEnd ? 1 : bStopEnd ? 2 : 0;
+					if ( g_TileStitch.flooredgestairside[iSide][iEnd].empty() ) iEnd = 0;
+					if ( g_TileStitch.flooredgestairside[iSide][iEnd].size() )
+					{
+						tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.flooredgestairside[iSide][iEnd], x, z, 685 + s ), cx, cy, cz, s * 90.0f );
+						continue;
+					}
+				}
+				// where narrow stairs arrive: corners onto an open side beside it, else a stop at a wall
+				int iBits = ( bRail[(s + 3) % 4] ? 1 : 0 ) + ( bRail[(s + 1) % 4] ? 2 : 0 ) + ( bStop[1] ? 4 : 0 ) + ( bStop[0] ? 8 : 0 );
+				if ( g_TileStitch.flooredgestairs[iBits].empty() ) iBits &= 3;
+				if ( g_TileStitch.flooredgestairs[iBits].empty() ) iBits = 0;
+				tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.flooredgestairs[iBits], x, z, 685 + s ), cx, cy, cz, s * 90.0f );
+				continue;
+			}
+			int iType = bStop[0] && bStop[1] ? 3 : bStop[0] ? 2 : bStop[1] ? 1 : 0;
+			if ( g_TileStitch.flooredges[iType].empty() ) iType = 0;
+			tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.flooredges[iType], x, z, 680 + s ), cx, cy, cz, s * 90.0f );
+		}
+		for ( int v = 0; v < 4; v++ )
+			if ( bRail[v] && bRail[(v + 1) % 4] ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.flooredgecorners, x, z, 690 + v ), cx, cy, cz, v * 90.0f );
 	}
 	int iCellTall = tilestitch_tallpos ( x, z, -1 ), iCellTallOut = tilestitch_tallpos ( x, z, -1, true );
 	bool bOpen[4];
@@ -1233,7 +1738,10 @@ static void tilestitch_buildcell ( int x, int z )
 		if ( iInv == 1 ) iInv = 0;
 		// a header under a full wall with open space below it (not under an inverse gable)
 		if ( iInv == 0 && tilestitch_header ( x, z, s ) )
+		{
 			for ( int k = 0; k < 2; k++ ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.beams[k], x, z, 630 + s + k * 1000 ), cx, cy, cz, s * 90.0f );
+			if ( g_TileStitch.bSkirt && g_TileStitch.iLevel == 1 ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.headerskirts[0], x, z, 700 + s ), cx, cy - fSize, cz, s * 90.0f );
+		}
 		if ( iInv == 1 )
 		{
 			// the opening under it has no wall below, so judge the stack by the room's cells (never lower)
@@ -1292,7 +1800,7 @@ static void tilestitch_buildcell ( int x, int z )
 		const std::vector<int>* pStairWall = NULL;
 		int iStairWall = tilestitch_stairwall ( x, z, s, &pStairWall );
 		if ( iStairWall == 1 ) tilestitch_addpiece ( out, tilestitch_pick ( *pStairWall, x, z, 780 + s ), cx, cy, cz, fYaw );
-		else if ( iStairWall == 0 && !( bReplaceInner && bAtCorner ) ) tilestitch_addpiece ( out, tilestitch_pick ( wallin, x, z, 10 + s ), cx, cy, cz, fYaw );
+		else if ( iStairWall == 0 && !( bReplaceInner && bAtCorner ) && !tilestitch_stairwallbelow ( x, z, s ) ) tilestitch_addpiece ( out, tilestitch_pick ( wallin, x, z, 10 + s ), cx, cy, cz, fYaw );
 		if ( !( bReplaceOuter && bAtCorner ) ) tilestitch_addpiece ( out, tilestitch_pick ( wallout, x, z, 20 + s ), cx, cy, cz, fYaw );
 	}
 	for ( int v = 0; v < 4; v++ )
@@ -1301,7 +1809,10 @@ static void tilestitch_buildcell ( int x, int z )
 		// beams meeting at this corner (an outside corner of the storey with open space below both sides)
 		int iT0 = 0, iT1 = 0;
 		if ( bOuter[v] && tilestitch_header ( x, z, v ) && tilestitch_header ( x, z, ( v + 1 ) % 4 ) && tilestitch_inverse ( x, z, v, &iT0 ) != 2 && tilestitch_inverse ( x, z, ( v + 1 ) % 4, &iT1 ) != 2 )
+		{
 			for ( int k = 0; k < 2; k++ ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.beamcorners[k], x, z, 640 + v + k * 1000 ), cx, cy, cz, fYaw );
+			if ( g_TileStitch.bSkirt && g_TileStitch.iLevel == 1 ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.headerskirts[1], x, z, 705 + v ), cx, cy - fSize, cz, fYaw );
+		}
 		if ( bOuter[v] && tilestitch_inverse ( x, z, v, &iT0 ) == 2 && tilestitch_inverse ( x, z, ( v + 1 ) % 4, &iT1 ) == 2 ) continue; // both walls opened by a roof
 		if ( bOuter[v] )
 		{
@@ -1374,10 +1885,10 @@ static void tilestitch_buildcell ( int x, int z )
 		const std::vector<int>* pSW = NULL;
 		int iSW = iEdge ? 0 : tilestitch_stairwall ( x, z, s, &pSW );
 		if ( iSW == 1 ) tilestitch_addpiece ( out, tilestitch_pick ( *pSW, x, z, 790 + s ), cx, cy, cz, s * 90.0f );
-		else if ( iSW == 0 ) tilestitch_addpiece ( out, tilestitch_pick ( *pList, x, z, 700 + s ), cx, cy, cz, s * 90.0f );
+		else if ( iSW == 0 && ( iEdge || !tilestitch_stairwallbelow ( x, z, s ) ) ) tilestitch_addpiece ( out, tilestitch_pick ( *pList, x, z, 700 + s ), cx, cy, cz, s * 90.0f );
 		iSW = iEdge ? 0 : tilestitch_stairwall ( nx, nz, ( s + 2 ) % 4, &pSW );
 		if ( iSW == 1 ) tilestitch_addpiece ( out, tilestitch_pick ( *pSW, nx, nz, 795 + s ), ncx, cy, ncz, ( ( s + 2 ) % 4 ) * 90.0f );
-		else if ( iSW == 0 ) tilestitch_addpiece ( out, tilestitch_pick ( *pListFar, nx, nz, 710 + s ), ncx, cy, ncz, ( ( s + 2 ) % 4 ) * 90.0f );
+		else if ( iSW == 0 && ( iEdge || !tilestitch_stairwallbelow ( nx, nz, ( s + 2 ) % 4 ) ) ) tilestitch_addpiece ( out, tilestitch_pick ( *pListFar, nx, nz, 710 + s ), ncx, cy, ncz, ( ( s + 2 ) % 4 ) * 90.0f );
 		if ( iEdge )
 		{
 			const std::vector<int>& ins = g_TileStitch.innerinserts[iEdge - 1].size() ? g_TileStitch.innerinserts[iEdge - 1] : ( iEdge == 1 ? g_TileStitch.doorinserts : g_TileStitch.windowinserts );
@@ -2215,6 +2726,204 @@ static void tilestitch_deactivate ( void )
 	g_TileStitch.iCursorEntID = 0;
 }
 
+// every piece list of a kit (again when a style choice changes)
+// a kit slot: the pieces the kit file names, else the ones found in the kit folder; noted for the kit report
+static void tilestitch_slotlist ( const std::string& sKey, const std::string& sExplicit, std::vector<int>& out )
+{
+	tilestitch_loadlist ( sExplicit.c_str(), out );
+	if ( out.size() ) g_TileStitch.kitfromfile.push_back ( sKey );
+	else
+	{
+		std::string sAuto = tilestitch_autoslot ( sKey );
+		if ( sAuto.size() ) tilestitch_loadlist ( sAuto.c_str(), out );
+		bool bKnown = false;
+		for ( size_t i = 0; i < sizeof(g_TileSlots) / sizeof(g_TileSlots[0]) && !bKnown; i++ ) bKnown = sKey == g_TileSlots[i].pKey;
+		if ( out.empty() && bKnown ) g_TileStitch.kitmissing.push_back ( sKey );
+	}
+	for ( size_t i = 0; i < out.size(); i++ )
+	{
+		std::string sFile = t.entitybank_s[out[i]].Get();
+		size_t sl = sFile.find_last_of ( "\\/" );
+		if ( sl != std::string::npos ) sFile = sFile.substr ( sl + 1 );
+		if ( sFile.size() > 4 ) sFile = sFile.substr ( 0, sFile.size() - 4 );
+		std::string sSide, sMat, sStyle, sPiece, sVar;
+		if ( tilestitch_splitname ( sFile, sSide, sMat, sStyle, sPiece, sVar ) ) g_TileStitch.kitused.insert ( tilestitch_lower ( sSide + "_" + sMat ) + "_" + tilestitch_normpiece ( sPiece ) );
+	}
+}
+
+// the kit folder: where the kit's floor is, else where the kit file is
+static std::string tilestitch_kitdir ( int iSel )
+{
+	std::string sFloor = t.entityprofile[iSel].tilefloor_s.Get();
+	size_t sl = sFloor.substr ( 0, sFloor.find ( '|' ) ).find_last_of ( '\\' );
+	if ( sl != std::string::npos ) return sFloor.substr ( 0, sl + 1 );
+	std::string sKit = t.entitybank_s[iSel].Get();
+	sl = sKit.find_last_of ( "\\/" );
+	return sl != std::string::npos ? sKit.substr ( 0, sl + 1 ) : "";
+}
+
+static void tilestitch_loadkitlists ( int iSel )
+{
+	std::map<std::string, std::string> lines;
+	std::string sAll = t.entityprofile[iSel].tileroof_s.Get();
+	size_t start = 0;
+	while ( start < sAll.size() )
+	{
+		size_t end = sAll.find ( ';', start );
+		if ( end == std::string::npos ) end = sAll.size();
+		std::string sEntry = sAll.substr ( start, end - start );
+		size_t eq = sEntry.find ( '=' );
+		if ( eq != std::string::npos )
+		{
+			std::string& sList = lines[sEntry.substr ( 0, eq )];
+			if ( sList.size() ) sList += "|";
+			sList += sEntry.substr ( eq + 1 );
+		}
+		start = end + 1;
+	}
+	// the kit folder, then every list
+	std::string sDir = tilestitch_kitdir ( iSel );
+	if ( sDir != g_TileStitch.sKitDir || g_TileStitch.kitfiles.empty() ) tilestitch_scankit ( sDir );
+	g_TileStitch.kitmissing.clear();
+	g_TileStitch.kitunused.clear();
+	g_TileStitch.kitfromfile.clear();
+	g_TileStitch.kitused.clear();
+	tilestitch_slotlist ( "tilefloor", t.entityprofile[iSel].tilefloor_s.Get(), g_TileStitch.floors );
+	tilestitch_slotlist ( "tilewallinner", t.entityprofile[iSel].tilewallinner_s.Get(), g_TileStitch.wallsinner );
+	tilestitch_slotlist ( "tilewallouter", t.entityprofile[iSel].tilewallouter_s.Get(), g_TileStitch.wallsouter );
+	tilestitch_slotlist ( "tilefoundation", t.entityprofile[iSel].tilefoundation_s.Get(), g_TileStitch.foundations );
+	tilestitch_slotlist ( "tilecornerinner", t.entityprofile[iSel].tilecornerinner_s.Get(), g_TileStitch.cornersinner );
+	tilestitch_slotlist ( "tilecornerouter", t.entityprofile[iSel].tilecornerouter_s.Get(), g_TileStitch.cornersouter );
+	tilestitch_slotlist ( "tilebendinner", t.entityprofile[iSel].tilebendinner_s.Get(), g_TileStitch.bendsinner );
+	tilestitch_slotlist ( "tilebendouter", t.entityprofile[iSel].tilebendouter_s.Get(), g_TileStitch.bendsouter );
+	tilestitch_slotlist ( "tiledoorinner", t.entityprofile[iSel].tiledoorinner_s.Get(), g_TileStitch.doorsinner );
+	tilestitch_slotlist ( "tiledoorouter", t.entityprofile[iSel].tiledoorouter_s.Get(), g_TileStitch.doorsouter );
+	tilestitch_slotlist ( "tiledoorinsert", t.entityprofile[iSel].tiledoorinsert_s.Get(), g_TileStitch.doorinserts );
+	tilestitch_slotlist ( "tilewindowinner", t.entityprofile[iSel].tilewindowinner_s.Get(), g_TileStitch.windowsinner );
+	tilestitch_slotlist ( "tilewindowouter", t.entityprofile[iSel].tilewindowouter_s.Get(), g_TileStitch.windowsouter );
+	tilestitch_slotlist ( "tilewindowinsert", t.entityprofile[iSel].tilewindowinsert_s.Get(), g_TileStitch.windowinserts );
+	tilestitch_slotlist ( "tiledoubledoorinner", t.entityprofile[iSel].tiledoubledoorinner_s.Get(), g_TileStitch.doubledoorsinner );
+	tilestitch_slotlist ( "tiledoubledoorouter", t.entityprofile[iSel].tiledoubledoorouter_s.Get(), g_TileStitch.doubledoorsouter );
+	tilestitch_slotlist ( "tiledoubledoorinsert", t.entityprofile[iSel].tiledoubledoorinsert_s.Get(), g_TileStitch.doubledoorinserts );
+	for ( int i = 0; i < 25; i++ )
+		for ( int e = 0; e < 2; e++ )
+			for ( int k = 0; k < 2; k++ )
+			{
+				std::string sKey = std::string("tileroof") + g_pTileRoofNames[i] + ( e ? "eave" : "" ) + ( k ? "outer" : "inner" );
+				tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.roof[i][e][k] );
+			}
+	static const char* pTallPart[6] = { "wall", "corner", "bend", "door", "window", "doubledoor" };
+	static const char* pTallPos[3] = { "lower", "mid", "upper" };
+	static const char* pInvType[3] = { "left", "peak", "right" };
+	static const char* pInvPos[4] = { "plain", "lower", "mid", "upper" };
+	for ( int i = 0; i < 3; i++ )
+		for ( int j = 0; j < 4; j++ )
+			for ( int k = 0; k < 2; k++ )
+			{
+				std::string sKey = std::string("tiletallinv") + pInvType[i] + pInvPos[j] + ( k ? "outer" : "inner" );
+				tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.inverse[i][j][k] );
+			}
+	static const char* pStairWallSide[3] = { "l", "r", "" };
+	static const char* pStairWallVar[3] = { "", "lowermid", "lowerupper" };
+	for ( int l = 0; l < 2; l++ )
+		for ( int v = 0; v < 3; v++ )
+			for ( int i = 0; i < 3; i++ )
+			{
+				std::string sKey = std::string("tiletallstairwall") + ( l ? "long" : "" ) + pStairWallVar[v] + pStairWallSide[i];
+				tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.stairwalls[l][v][i] );
+			}
+	static const char* pHeadPiece[4] = { "tiletallheader", "tiletallheadercorner", "tiletallsoffit", "tiletallsoffitcorner" };
+	std::vector<int>* pHeadList[4] = { g_TileStitch.beams, g_TileStitch.beamcorners, g_TileStitch.soffits, g_TileStitch.soffitcorners };
+	for ( int p = 0; p < 4; p++ )
+		for ( int k = 0; k < 2; k++ )
+		{
+			std::string sKey = std::string(pHeadPiece[p]) + ( k ? "outer" : "inner" );
+			tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", pHeadList[p][k] );
+		}
+	tilestitch_slotlist ( "tiletallsoffitskirtouter", lines.count ( "tiletallsoffitskirtouter" ) ? lines["tiletallsoffitskirtouter"] : "", g_TileStitch.soffitskirts[0] );
+	tilestitch_slotlist ( "tiletallsoffitcornerskirtouter", lines.count ( "tiletallsoffitcornerskirtouter" ) ? lines["tiletallsoffitcornerskirtouter"] : "", g_TileStitch.soffitskirts[1] );
+	tilestitch_slotlist ( "tiletallheaderskirtouter", lines.count ( "tiletallheaderskirtouter" ) ? lines["tiletallheaderskirtouter"] : "", g_TileStitch.headerskirts[0] );
+	tilestitch_slotlist ( "tiletallheadercornerskirtouter", lines.count ( "tiletallheadercornerskirtouter" ) ? lines["tiletallheadercornerskirtouter"] : "", g_TileStitch.headerskirts[1] );
+	for ( int i = 0; i < 16; i++ )
+	{
+		if ( ( i & 1 ) && ( i & 4 ) ) continue; // a corner and a stop on the same side can't happen
+		if ( ( i & 2 ) && ( i & 8 ) ) continue;
+		std::string sKey = std::string("tiletallflooredgestair") + ( i & 1 ? "cornerl" : "" ) + ( i & 2 ? "cornerr" : "" ) + ( i & 4 ? "stopl" : "" ) + ( i & 8 ? "stopr" : "" );
+		tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.flooredgestairs[i] );
+	}
+	for ( int i = 0; i < 3; i++ )
+		for ( int j = 0; j < 3; j++ )
+			for ( int k = 0; k < 2; k++ )
+			{
+				std::string sKey = std::string("tiletallgable") + pInvType[i] + pTallPos[j] + ( k ? "outer" : "inner" );
+				tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.gabletall[i][j][k] );
+			}
+	tilestitch_slotlist ( "tiletallceiling", lines.count ( "tiletallceiling" ) ? lines["tiletallceiling"] : "", g_TileStitch.ceilings );
+	tilestitch_slotlist ( "tiletallrailing", lines.count ( "tiletallrailing" ) ? lines["tiletallrailing"] : "", g_TileStitch.railings[0] );
+	tilestitch_slotlist ( "tiletallrailingcorner", lines.count ( "tiletallrailingcorner" ) ? lines["tiletallrailingcorner"] : "", g_TileStitch.railings[1] );
+	const char* pEdgeKey[4] = { "tiletallflooredge", "tiletallflooredgestopl", "tiletallflooredgestopr", "tiletallflooredgestoplr" };
+	for ( int i = 0; i < 4; i++ ) tilestitch_slotlist ( pEdgeKey[i], lines.count ( pEdgeKey[i] ) ? lines[pEdgeKey[i]] : "", g_TileStitch.flooredges[i] );
+	tilestitch_slotlist ( "tiletallflooredgecorner", lines.count ( "tiletallflooredgecorner" ) ? lines["tiletallflooredgecorner"] : "", g_TileStitch.flooredgecorners );
+	tilestitch_slotlist ( "tiletallpost", lines.count ( "tiletallpost" ) ? lines["tiletallpost"] : "", g_TileStitch.posts );
+	tilestitch_slotlist ( "tiletallinnerdoorinsert", lines.count ( "tiletallinnerdoorinsert" ) ? lines["tiletallinnerdoorinsert"] : "", g_TileStitch.innerinserts[0] );
+	tilestitch_slotlist ( "tiletallinnerwindowinsert", lines.count ( "tiletallinnerwindowinsert" ) ? lines["tiletallinnerwindowinsert"] : "", g_TileStitch.innerinserts[1] );
+	tilestitch_slotlist ( "tiletallinnerdoubledoorinsert", lines.count ( "tiletallinnerdoubledoorinsert" ) ? lines["tiletallinnerdoubledoorinsert"] : "", g_TileStitch.innerinserts[2] );
+	tilestitch_slotlist ( "tiletallstairs", lines.count ( "tiletallstairs" ) ? lines["tiletallstairs"] : "", g_TileStitch.stairpieces[0] );
+	tilestitch_slotlist ( "tiletallstairslong", lines.count ( "tiletallstairslong" ) ? lines["tiletallstairslong"] : "", g_TileStitch.stairpieces[1] );
+	static const char* pRails[4] = { "", "raill", "railr", "railrraill" };
+	for ( int l = 0; l < 2; l++ )
+		for ( int w = 0; w < 2; w++ )
+			for ( int r = 0; r < 4; r++ )
+			{
+				std::string sKey = std::string("tiletallstairs") + ( l ? "long" : "" ) + ( w ? "wide" : "narrow" ) + pRails[r];
+				tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.stairset[l][w][r] );
+			}
+	for ( int l = 0; l < 2; l++ )
+		for ( int i = 0; i < 2; i++ )
+			for ( int r = 0; r < 4; r++ )
+			{
+				std::string sKey = std::string("tiletallstairs") + ( l ? "long" : "" ) + "narrow" + ( i ? "right" : "left" ) + pRails[r];
+				tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.stairside[l][i][r] );
+			}
+	for ( int i = 0; i < 2; i++ )
+		for ( int e = 0; e < 3; e++ )
+		{
+			std::string sKey = std::string("tiletallflooredgestair") + ( i ? "right" : "left" ) + ( e == 1 ? ( i ? "cornerr" : "cornerl" ) : e == 2 ? ( i ? "stopr" : "stopl" ) : "" );
+			tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.flooredgestairside[i][e] );
+		}
+	static const char* pSkirt[3] = { "wall", "corner", "bend" };
+	for ( int i = 0; i < 3; i++ )
+	{
+		std::string sKey = std::string("tiletall") + pSkirt[i] + "skirtouter";
+		tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.skirts[i] );
+	}
+	for ( int i = 0; i < 6; i++ )
+		for ( int j = 0; j < 3; j++ )
+			for ( int k = 0; k < 2; k++ )
+			{
+				std::string sKey = std::string("tiletall") + pTallPart[i] + pTallPos[j] + ( k ? "outer" : "inner" );
+				tilestitch_slotlist ( sKey, lines.count ( sKey ) ? lines[sKey] : "", g_TileStitch.tall[i][j][k] );
+			}
+	for ( int i = 0; i < 25; i++ )
+	{
+		std::string sKey = std::string("tileroofturn") + g_pTileRoofNames[i];
+		int iDeg = 0;
+		auto itTurn = lines.find ( sKey );
+		if ( itTurn != lines.end() ) iDeg = atoi ( itTurn->second.c_str() );
+		g_TileStitch.iRoofTurn[i] = ( ( (int)floor ( iDeg / 90.0f + 0.5f ) ) % 4 + 4 ) % 4;
+	}
+	// kit pieces no slot uses (any style or variant of a piece in use counts as used)
+	std::set<std::string> unused;
+	for ( auto it = g_TileStitch.kitfiles.begin(); it != g_TileStitch.kitfiles.end(); ++it )
+	{
+		std::string sSide, sMat, sStyle, sPiece, sVar;
+		if ( tilestitch_splitname ( it->second, sSide, sMat, sStyle, sPiece, sVar ) == false ) continue;
+		if ( g_TileStitch.kitused.count ( tilestitch_lower ( sSide + "_" + sMat ) + "_" + tilestitch_normpiece ( sPiece ) ) ) continue;
+		unused.insert ( sSide + "_" + sMat + ( sStyle.empty() ? "" : "-" + sStyle ) + "_" + sPiece );
+	}
+	g_TileStitch.kitunused.assign ( unused.begin(), unused.end() );
+}
+
 // called when something is about to be put on the cursor
 static void tilestitch_resolveconstructselection ( void )
 {
@@ -2222,7 +2931,9 @@ static void tilestitch_resolveconstructselection ( void )
 	if ( iSel > 0 && iSel <= g.entidmaster && Len(t.entityprofile[iSel].tilefloor_s.Get()) > 0 )
 	{
 		std::vector<int> floors;
-		tilestitch_loadlist ( t.entityprofile[iSel].tilefloor_s.Get(), floors );
+		std::string sDir = tilestitch_kitdir ( iSel );
+		if ( sDir != g_TileStitch.sKitDir || g_TileStitch.kitfiles.empty() ) tilestitch_scankit ( sDir );
+		tilestitch_slotlist ( "tilefloor", t.entityprofile[iSel].tilefloor_s.Get(), floors );
 		if ( floors.size() > 0 )
 		{
 			if ( g_TileStitch.bActive ) tilestitch_finish ( );
@@ -2232,145 +2943,8 @@ static void tilestitch_resolveconstructselection ( void )
 			g_TileStitch.iKitEntID = iSel;
 			g_TileStitch.iCursorEntID = floors[0];
 			g_TileStitch.floors = floors;
-			tilestitch_loadlist ( t.entityprofile[iSel].tilewallinner_s.Get(), g_TileStitch.wallsinner );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilewallouter_s.Get(), g_TileStitch.wallsouter );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilefoundation_s.Get(), g_TileStitch.foundations );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilecornerinner_s.Get(), g_TileStitch.cornersinner );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilecornerouter_s.Get(), g_TileStitch.cornersouter );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilebendinner_s.Get(), g_TileStitch.bendsinner );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilebendouter_s.Get(), g_TileStitch.bendsouter );
-			tilestitch_loadlist ( t.entityprofile[iSel].tiledoorinner_s.Get(), g_TileStitch.doorsinner );
-			tilestitch_loadlist ( t.entityprofile[iSel].tiledoorouter_s.Get(), g_TileStitch.doorsouter );
-			tilestitch_loadlist ( t.entityprofile[iSel].tiledoorinsert_s.Get(), g_TileStitch.doorinserts );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilewindowinner_s.Get(), g_TileStitch.windowsinner );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilewindowouter_s.Get(), g_TileStitch.windowsouter );
-			tilestitch_loadlist ( t.entityprofile[iSel].tilewindowinsert_s.Get(), g_TileStitch.windowinserts );
-			tilestitch_loadlist ( t.entityprofile[iSel].tiledoubledoorinner_s.Get(), g_TileStitch.doubledoorsinner );
-			tilestitch_loadlist ( t.entityprofile[iSel].tiledoubledoorouter_s.Get(), g_TileStitch.doubledoorsouter );
-			tilestitch_loadlist ( t.entityprofile[iSel].tiledoubledoorinsert_s.Get(), g_TileStitch.doubledoorinserts );
-			// roof lists: 'tileroofslopeeaveouter=a.fpe;tileroofslopeouter=b.fpe;...' grouped by key
-			{
-				std::map<std::string, std::string> lines;
-				std::string sAll = t.entityprofile[iSel].tileroof_s.Get();
-				size_t start = 0;
-				while ( start < sAll.size() )
-				{
-					size_t end = sAll.find ( ';', start );
-					if ( end == std::string::npos ) end = sAll.size();
-					std::string sEntry = sAll.substr ( start, end - start );
-					size_t eq = sEntry.find ( '=' );
-					if ( eq != std::string::npos )
-					{
-						std::string& sList = lines[sEntry.substr ( 0, eq )];
-						if ( sList.size() ) sList += "|";
-						sList += sEntry.substr ( eq + 1 );
-					}
-					start = end + 1;
-				}
-				for ( int i = 0; i < 25; i++ )
-					for ( int e = 0; e < 2; e++ )
-						for ( int k = 0; k < 2; k++ )
-						{
-							std::string sKey = std::string("tileroof") + g_pTileRoofNames[i] + ( e ? "eave" : "" ) + ( k ? "outer" : "inner" );
-							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.roof[i][e][k] );
-						}
-				static const char* pTallPart[6] = { "wall", "corner", "bend", "door", "window", "doubledoor" };
-				static const char* pTallPos[3] = { "lower", "mid", "upper" };
-				static const char* pInvType[3] = { "left", "peak", "right" };
-				static const char* pInvPos[4] = { "plain", "lower", "mid", "upper" };
-				for ( int i = 0; i < 3; i++ )
-					for ( int j = 0; j < 4; j++ )
-						for ( int k = 0; k < 2; k++ )
-						{
-							std::string sKey = std::string("tiletallinv") + pInvType[i] + pInvPos[j] + ( k ? "outer" : "inner" );
-							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.inverse[i][j][k] );
-						}
-				{
-					// the kit folder (from any piece the kit found beside it)
-					std::string sDir;
-					for ( auto it = lines.begin(); it != lines.end() && sDir.empty(); ++it )
-					{
-						size_t sl = it->second.find_last_of ( '\\' );
-						if ( sl != std::string::npos ) sDir = it->second.substr ( 0, sl + 1 );
-					}
-					static const char* pStylePiece[4] = { "tiletallheader", "tiletallheadercorner", "tiletallsoffit", "tiletallsoffitcorner" };
-					for ( int p = 0; p < 4; p++ )
-						for ( int k = 0; k < 2; k++ )
-						{
-							std::string sKey = std::string(pStylePiece[p]) + ( k ? "outer" : "inner" );
-							tilestitch_loadstyles ( lines.count ( sKey ) ? lines[sKey] : "", sDir, g_TileStitch.stylevariants[p][k] );
-						}
-					for ( int g = 0; g < 4; g++ )
-					{
-						int k = g % 2, p0 = ( g / 2 ) * 2;
-						std::set<std::string> names;
-						for ( int p = p0; p < p0 + 2; p++ )
-							for ( auto it = g_TileStitch.stylevariants[p][k].begin(); it != g_TileStitch.stylevariants[p][k].end(); ++it ) names.insert ( it->first );
-						g_TileStitch.stylenames[g].assign ( names.begin(), names.end() ); // "" (the basic one) sorts first
-						// default: the basic style, else the first style the main piece has
-						g_TileStitch.iStyle[g] = 0;
-						const std::map<std::string, std::vector<int>>& main = g_TileStitch.stylevariants[p0][k];
-						if ( main.count ( "" ) == 0 && main.size() )
-							for ( size_t i = 0; i < g_TileStitch.stylenames[g].size(); i++ )
-								if ( g_TileStitch.stylenames[g][i] == main.begin()->first ) { g_TileStitch.iStyle[g] = (int)i; break; }
-					}
-				}
-				static const char* pStairWallSide[3] = { "l", "r", "" };
-				static const char* pStairWallVar[3] = { "", "lowermid", "lowerupper" };
-				for ( int l = 0; l < 2; l++ )
-					for ( int v = 0; v < 3; v++ )
-						for ( int i = 0; i < 3; i++ )
-						{
-							std::string sKey = std::string("tiletallstairwall") + ( l ? "long" : "" ) + pStairWallVar[v] + pStairWallSide[i];
-							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.stairwalls[l][v][i] );
-						}
-				tilestitch_applystyles ( );
-				for ( int i = 0; i < 3; i++ )
-					for ( int j = 0; j < 3; j++ )
-						for ( int k = 0; k < 2; k++ )
-						{
-							std::string sKey = std::string("tiletallgable") + pInvType[i] + pTallPos[j] + ( k ? "outer" : "inner" );
-							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.gabletall[i][j][k] );
-						}
-				tilestitch_loadlist ( lines.count ( "tiletallceiling" ) ? lines["tiletallceiling"].c_str() : "", g_TileStitch.ceilings );
-				tilestitch_loadlist ( lines.count ( "tiletallrailing" ) ? lines["tiletallrailing"].c_str() : "", g_TileStitch.railings[0] );
-				tilestitch_loadlist ( lines.count ( "tiletallrailingcorner" ) ? lines["tiletallrailingcorner"].c_str() : "", g_TileStitch.railings[1] );
-				tilestitch_loadlist ( lines.count ( "tiletallpost" ) ? lines["tiletallpost"].c_str() : "", g_TileStitch.posts );
-				tilestitch_loadlist ( lines.count ( "tiletallinnerdoorinsert" ) ? lines["tiletallinnerdoorinsert"].c_str() : "", g_TileStitch.innerinserts[0] );
-				tilestitch_loadlist ( lines.count ( "tiletallinnerwindowinsert" ) ? lines["tiletallinnerwindowinsert"].c_str() : "", g_TileStitch.innerinserts[1] );
-				tilestitch_loadlist ( lines.count ( "tiletallinnerdoubledoorinsert" ) ? lines["tiletallinnerdoubledoorinsert"].c_str() : "", g_TileStitch.innerinserts[2] );
-				tilestitch_loadlist ( lines.count ( "tiletallstairs" ) ? lines["tiletallstairs"].c_str() : "", g_TileStitch.stairpieces[0] );
-				tilestitch_loadlist ( lines.count ( "tiletallstairslong" ) ? lines["tiletallstairslong"].c_str() : "", g_TileStitch.stairpieces[1] );
-				static const char* pRails[4] = { "", "raill", "railr", "railrraill" };
-				for ( int l = 0; l < 2; l++ )
-					for ( int w = 0; w < 2; w++ )
-						for ( int r = 0; r < 4; r++ )
-						{
-							std::string sKey = std::string("tiletallstairs") + ( l ? "long" : "" ) + ( w ? "wide" : "narrow" ) + pRails[r];
-							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.stairset[l][w][r] );
-						}
-				static const char* pSkirt[3] = { "wall", "corner", "bend" };
-				for ( int i = 0; i < 3; i++ )
-				{
-					std::string sKey = std::string("tiletall") + pSkirt[i] + "skirtouter";
-					tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.skirts[i] );
-				}
-				for ( int i = 0; i < 6; i++ )
-					for ( int j = 0; j < 3; j++ )
-						for ( int k = 0; k < 2; k++ )
-						{
-							std::string sKey = std::string("tiletall") + pTallPart[i] + pTallPos[j] + ( k ? "outer" : "inner" );
-							tilestitch_loadlist ( lines.count ( sKey ) ? lines[sKey].c_str() : "", g_TileStitch.tall[i][j][k] );
-						}
-				for ( int i = 0; i < 25; i++ )
-				{
-					std::string sKey = std::string("tileroofturn") + g_pTileRoofNames[i];
-					int iDeg = 0;
-					auto itTurn = lines.find ( sKey );
-					if ( itTurn != lines.end() ) iDeg = atoi ( itTurn->second.c_str() );
-					g_TileStitch.iRoofTurn[i] = ( ( (int)floor ( iDeg / 90.0f + 0.5f ) ) % 4 + 4 ) % 4;
-				}
-			}
+			g_TileStitch.kitfiles.clear(); // look at the kit folder again (new pieces, new styles)
+			tilestitch_loadkitlists ( iSel );
 			g_TileStitch.fRoofRise = t.entityprofile[iSel].tilerise;
 			// a new kit starts with Brush and Wall
 			g_TileStitch.iMode = 1;
@@ -2811,38 +3385,95 @@ void tilestitch_drawpanel ( void )
 	ImGui::PushItemWidth ( 140 );
 	if ( ImGui::DragFloat ( "Height offset", &g_TileStitch.fHeightOffset, 1.0f, -10000.0f, 10000.0f, "%.0f" ) ) bChanged = true;
 	if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "The floor sits at the ground height of the first painted cell plus this" );
-	// header / soffit styles, where the kit has more than one
+	// styles, where the kit has pieces in more than one: one choice for all, a fold-out to set each group
+	if ( g_TileStitch.masterstyles.size() > 1 )
 	{
-		static const char* pGroupName[4] = { "Header inner", "Header outer", "Soffit inner", "Soffit outer" };
-		for ( int g = 0; g < 4; g++ )
+		auto label = [] ( const std::string& n ) -> std::string
 		{
-			const std::vector<std::string>& names = g_TileStitch.stylenames[g];
-			if ( names.size() < 2 ) continue;
-			auto label = [] ( const std::string& n ) -> std::string
+			if ( n.empty() ) return "Basic";
+			std::string r = n;
+			for ( size_t i = 1; i < r.size(); i++ ) if ( r[i - 1] != '-' ) r[i] = (char)tolower ( (unsigned char)r[i] );
+			return r;
+		};
+		bool bStyleChanged = false;
+		const std::vector<std::string>& all = g_TileStitch.masterstyles;
+		std::string sMaster = g_TileStitch.iMasterStyle >= 0 && g_TileStitch.iMasterStyle < (int)all.size() ? label ( all[g_TileStitch.iMasterStyle] ) : "Mixed";
+		if ( ImGui::BeginCombo ( "Style", sMaster.c_str() ) )
+		{
+			for ( int i = 0; i < (int)all.size(); i++ )
+				if ( ImGui::Selectable ( label ( all[i] ).c_str(), i == g_TileStitch.iMasterStyle ) )
+				{
+					// every group that has this style takes it, the others go back to their default
+					g_TileStitch.iMasterStyle = i;
+					for ( auto it = g_TileStitch.stylegroups.begin(); it != g_TileStitch.stylegroups.end(); ++it )
+						g_TileStitch.stylechoice[it->first] = std::find ( it->second.begin(), it->second.end(), all[i] ) != it->second.end() ? all[i] : it->second[0];
+					bStyleChanged = true;
+				}
+			ImGui::EndCombo ( );
+		}
+		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Use this style for every piece the kit has it for" );
+		if ( ImGui::TreeNode ( "Style of each piece" ) )
+		{
+			for ( auto it = g_TileStitch.stylegroups.begin(); it != g_TileStitch.stylegroups.end(); ++it )
 			{
-				if ( n.empty() ) return "Basic";
-				std::string r = n;
-				for ( size_t i = 1; i < r.size(); i++ ) r[i] = (char)tolower ( (unsigned char)r[i] );
-				return r;
-			};
-			int iCur = g_TileStitch.iStyle[g] < (int)names.size() ? g_TileStitch.iStyle[g] : 0;
-			if ( ImGui::BeginCombo ( pGroupName[g], label ( names[iCur] ).c_str() ) )
+				std::string& sChoice = g_TileStitch.stylechoice[it->first];
+				if ( ImGui::BeginCombo ( it->first.c_str(), label ( sChoice ).c_str() ) )
+				{
+					for ( size_t i = 0; i < it->second.size(); i++ )
+						if ( ImGui::Selectable ( label ( it->second[i] ).c_str(), it->second[i] == sChoice ) ) { sChoice = it->second[i]; g_TileStitch.iMasterStyle = -1; bStyleChanged = true; }
+					ImGui::EndCombo ( );
+				}
+			}
+			ImGui::TreePop ( );
+		}
+		if ( bStyleChanged ) { tilestitch_loadkitlists ( g_TileStitch.iKitEntID ); bChanged = true; }
+	}
+	// materials, where the kit has a piece in more than one: picking one sets every group that has it
+	if ( g_TileStitch.materialgroups.size() && ImGui::TreeNode ( "Materials" ) )
+	{
+		bool bMatChanged = false;
+		for ( auto it = g_TileStitch.materialgroups.begin(); it != g_TileStitch.materialgroups.end(); ++it )
+		{
+			std::string sChoice = g_TileStitch.materialchoice[it->first];
+			if ( ImGui::BeginCombo ( it->first.c_str(), sChoice.c_str() ) )
 			{
-				for ( int i = 0; i < (int)names.size(); i++ )
-					if ( ImGui::Selectable ( label ( names[i] ).c_str(), i == iCur ) ) { g_TileStitch.iStyle[g] = i; tilestitch_applystyles ( ); bChanged = true; }
+				for ( size_t i = 0; i < it->second.size(); i++ )
+					if ( ImGui::Selectable ( it->second[i].c_str(), it->second[i] == sChoice ) )
+					{
+						for ( auto g = g_TileStitch.materialgroups.begin(); g != g_TileStitch.materialgroups.end(); ++g )
+							if ( std::find ( g->second.begin(), g->second.end(), it->second[i] ) != g->second.end() ) g_TileStitch.materialchoice[g->first] = it->second[i];
+						bMatChanged = true;
+					}
 				ImGui::EndCombo ( );
 			}
 		}
+		ImGui::TreePop ( );
+		if ( bMatChanged ) { tilestitch_loadkitlists ( g_TileStitch.iKitEntID ); bChanged = true; }
+	}
+	// kit report: what the kit folder is missing and what it has that nothing uses
+	{
+		char pReport[96];
+		sprintf ( pReport, "Kit report (%d missing, %d unused)###tskitreport", (int)g_TileStitch.kitmissing.size(), (int)g_TileStitch.kitunused.size() );
+		if ( ImGui::TreeNode ( pReport ) )
+		{
+			if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Pieces are found in the kit folder by name: Side_Material[-STYLE]_Piece[-DETAILS]_Variant" );
+			ImGui::TextDisabled ( "No piece found for:" );
+			for ( size_t i = 0; i < g_TileStitch.kitmissing.size(); i++ ) ImGui::BulletText ( "%s", g_TileStitch.kitmissing[i].c_str() );
+			ImGui::TextDisabled ( "Not used:" );
+			for ( size_t i = 0; i < g_TileStitch.kitunused.size(); i++ ) ImGui::BulletText ( "%s", g_TileStitch.kitunused[i].c_str() );
+			ImGui::TextDisabled ( "Set by the kit file: %d", (int)g_TileStitch.kitfromfile.size() );
+			ImGui::TreePop ( );
+		}
 	}
 	ImGui::PopItemWidth ( );
-	if ( g_TileStitch.foundations.size() + g_TileStitch.skirts[0].size() > 0 )
+	if ( g_TileStitch.foundations.size() + g_TileStitch.skirts[0].size() + g_TileStitch.soffitskirts[0].size() + g_TileStitch.headerskirts[0].size() > 0 )
 	{
 		ImGui::Text ( "Base" );
 		if ( tilestitch_iconbutton ( "##tsfound", "Foundation", 14, g_TileStitch.bFoundation, true, g_TileStitch.foundations.size() > 0 ) ) { g_TileStitch.bFoundation = !g_TileStitch.bFoundation; bChanged = true; }
 		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "Foundation pieces under the ground storey walls" );
 		ImGui::SameLine ( );
-		if ( tilestitch_iconbutton ( "##tsskirt", "Skirting", 15, g_TileStitch.bSkirt, true, g_TileStitch.skirts[0].size() > 0 ) ) { g_TileStitch.bSkirt = !g_TileStitch.bSkirt; bChanged = true; }
-		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "An outer skirting over the foundation (kit WallSKIRT / CornerSKIRT)" );
+		if ( tilestitch_iconbutton ( "##tsskirt", "Skirting", 15, g_TileStitch.bSkirt, true, g_TileStitch.skirts[0].size() + g_TileStitch.soffitskirts[0].size() + g_TileStitch.headerskirts[0].size() > 0 ) ) { g_TileStitch.bSkirt = !g_TileStitch.bSkirt; bChanged = true; }
+		if ( ImGui::IsItemHovered() ) ImGui::SetTooltip ( "An outer skirting over the foundation, and under overhanging floors\n(kit Wall-SKIRT / Corner-SKIRT / Soffit-SKIRT / SoffitCorner-SKIRT)" );
 	}
 	if ( tilestitch_hasroof() )
 	{
