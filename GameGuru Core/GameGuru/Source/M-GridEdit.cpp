@@ -1009,8 +1009,11 @@ static int tilestitch_tallpos ( int x, int z, int s, bool bOuter = false )
 	{
 		auto it = g_TileStitch.levels.find ( g_TileStitch.iLevel - 1 );
 		bBelow = it != g_TileStitch.levels.end() && wallat ( it->second );
+		// the inner skin over an inside wall of the storey below (that storey carries on past this wall)
+		if ( !bBelow && !bOuter && s >= 0 && it != g_TileStitch.levels.end() && it->second.cells.count ( k ) && it->second.inwalls.count ( tilestitch_inwallkey ( x, z, s ) ) ) bBelow = true;
 	}
-	if ( s >= 0 && !bBelow && tilestitch_header ( x, z, s ) ) bBelow = true;
+	// a header below only carries the inner skin on when this cell is open to the storey below (no floor)
+	if ( s >= 0 && !bBelow && ( bOuter || g_TileStitch.voids.count ( k ) ) && tilestitch_header ( x, z, s ) ) bBelow = true;
 	auto up = g_TileStitch.levels.find ( g_TileStitch.iLevel + 1 );
 	if ( up != g_TileStitch.levels.end() && ( bOuter || up->second.voids.count ( k ) ) ) bAbove = wallat ( up->second );
 	// the top wall under a gable: the room carries on up into the gable
@@ -1092,7 +1095,7 @@ static int tilestitch_inverse ( int x, int z, int s, int* pType )
 
 // where an inside wall (on side s of cell x,z) sits in a stack: -1 single, 0 lower, 1 mid, 2 upper. It stacks on the same wall
 // through a storey with no floor, or on a header (*pHeader) when the storey below is open under it
-static int tilestitch_inwallpos ( int x, int z, int s, bool* pHeader )
+static int tilestitch_inwallpos ( int x, int z, int s, bool* pHeader, int fx, int fz )
 {
 	std::pair<long long,int> wk = tilestitch_inwallkey ( x, z, s );
 	long long key = wk.first;
@@ -1100,8 +1103,11 @@ static int tilestitch_inwallpos ( int x, int z, int s, bool* pHeader )
 	long long nk = tilestitch_key ( ox + g_iTileSideDX[wk.second], oz + g_iTileSideDZ[wk.second] );
 	auto has = [&] ( const tilestitchlevel& lv ) -> bool { return lv.inwalls.count ( wk ) && lv.cells.count ( key ) && lv.cells.count ( nk ); };
 	auto dn = g_TileStitch.levels.find ( g_TileStitch.iLevel - 1 ), up = g_TileStitch.levels.find ( g_TileStitch.iLevel + 1 );
-	bool bBelow = g_TileStitch.voids.count ( key ) && dn != g_TileStitch.levels.end() && has ( dn->second );
-	bool bAbove = up != g_TileStitch.levels.end() && up->second.voids.count ( key ) && has ( up->second );
+	// each face stacks by its own room (fx,fz): a floor on the other side does not change this side
+	long long fk = tilestitch_key ( fx, fz );
+	bool bBelow = g_TileStitch.voids.count ( fk ) && dn != g_TileStitch.levels.end() && has ( dn->second );
+	long long ok = fk == key ? nk : key; // the cell on the other side
+	bool bAbove = up != g_TileStitch.levels.end() && up->second.voids.count ( fk ) && ( has ( up->second ) || ( up->second.cells.count ( fk ) && up->second.cells.count ( ok ) == 0 ) );
 	*pHeader = false;
 	if ( !bBelow && dn != g_TileStitch.levels.end() && dn->second.cells.count ( key ) && dn->second.cells.count ( nk ) && dn->second.inwalls.count ( wk ) == 0 )
 		bBelow = *pHeader = true;
@@ -1223,6 +1229,8 @@ static void tilestitch_buildcell ( int x, int z )
 		const std::vector<int>& wallout = *pOut;
 		int iInvType = 0, iInv = tilestitch_inverse ( x, z, s, &iInvType );
 		if ( iInv == 2 ) continue;
+		// a lower roof that stops against this wall: keep the wall whole (it hides that roof's space), no inverse gable
+		if ( iInv == 1 ) iInv = 0;
 		// a header under a full wall with open space below it (not under an inverse gable)
 		if ( iInv == 0 && tilestitch_header ( x, z, s ) )
 			for ( int k = 0; k < 2; k++ ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.beams[k], x, z, 630 + s + k * 1000 ), cx, cy, cz, s * 90.0f );
@@ -1292,7 +1300,7 @@ static void tilestitch_buildcell ( int x, int z )
 		float fYaw = v * 90.0f;
 		// beams meeting at this corner (an outside corner of the storey with open space below both sides)
 		int iT0 = 0, iT1 = 0;
-		if ( bOuter[v] && tilestitch_header ( x, z, v ) && tilestitch_header ( x, z, ( v + 1 ) % 4 ) && tilestitch_inverse ( x, z, v, &iT0 ) == 0 && tilestitch_inverse ( x, z, ( v + 1 ) % 4, &iT1 ) == 0 )
+		if ( bOuter[v] && tilestitch_header ( x, z, v ) && tilestitch_header ( x, z, ( v + 1 ) % 4 ) && tilestitch_inverse ( x, z, v, &iT0 ) != 2 && tilestitch_inverse ( x, z, ( v + 1 ) % 4, &iT1 ) != 2 )
 			for ( int k = 0; k < 2; k++ ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.beamcorners[k], x, z, 640 + v + k * 1000 ), cx, cy, cz, fYaw );
 		if ( bOuter[v] && tilestitch_inverse ( x, z, v, &iT0 ) == 2 && tilestitch_inverse ( x, z, ( v + 1 ) % 4, &iT1 ) == 2 ) continue; // both walls opened by a roof
 		if ( bOuter[v] )
@@ -1318,12 +1326,13 @@ static void tilestitch_buildcell ( int x, int z )
 		int nx = x + g_iTileSideDX[s], nz = z + g_iTileSideDZ[s];
 		float ncx = ( nx + 0.5f ) * fSize, ncz = ( nz + 0.5f ) * fSize;
 		// stacked in a tall room when the same wall carries on up (or down) through a storey with no floor
-		int iPos = -1;
+		int iPos = -1, iPosFar = -1;
 		{
 			std::pair<long long,int> wk = std::make_pair ( key, s );
 			long long nk = tilestitch_key ( nx, nz );
 			bool bHeader = false;
-			iPos = tilestitch_inwallpos ( x, z, s, &bHeader );
+			iPos = tilestitch_inwallpos ( x, z, s, &bHeader, x, z );
+			iPosFar = tilestitch_inwallpos ( x, z, s, &bHeader, nx, nz );
 			// a header under it (inner skin facing this cell, outer skin facing the other, like an outside wall's)
 			if ( bHeader )
 				for ( int k = 0; k < 2; k++ ) tilestitch_addpiece ( out, tilestitch_pick ( g_TileStitch.beams[k], x, z, 650 + s + k * 1000 ), cx, cy, cz, s * 90.0f );
@@ -1331,12 +1340,13 @@ static void tilestitch_buildcell ( int x, int z )
 		int iEdge = 0;
 		auto itEdge = g_TileStitch.edges.find ( std::make_pair ( key, s ) );
 		if ( itEdge != g_TileStitch.edges.end() ) iEdge = itEdge->second;
-		if ( ( iEdge == 1 || iEdge == 3 ) && iPos > 0 ) iEdge = 0; // in a tall room doors only go in the lowest storey
+		if ( ( iEdge == 1 || iEdge == 3 ) && ( iPos > 0 || iPosFar > 0 ) ) iEdge = 0; // in a tall room doors only go in the lowest storey
 		if ( iEdge == 4 ) continue; // second half of a double door: the first half's cell holds its pieces
 		if ( iEdge == 3 )
 		{
 			// double door: each face's piece runs along its own +X, so the far face starts from the cell across from the second half
 			const std::vector<int>& dd = tilestitch_talllist ( 5, iPos, 0, g_TileStitch.doubledoorsinner );
+			const std::vector<int>& ddFar = tilestitch_talllist ( 5, iPosFar > 0 ? iPos : iPosFar, 0, g_TileStitch.doubledoorsinner );
 			int a = ( s + 1 ) % 4;
 			float fAlong = g_TileStitch.fDoubleOffset;
 			float mx = cx + g_iTileSideDX[a] * fAlong, mz = cz + g_iTileSideDZ[a] * fAlong;
@@ -1344,7 +1354,7 @@ static void tilestitch_buildcell ( int x, int z )
 			if ( dd.size() )
 			{
 				tilestitch_addpiece ( out, tilestitch_pick ( dd, x, z, 750 + s ), mx, cy, mz, s * 90.0f );
-				tilestitch_addpiece ( out, tilestitch_pick ( dd, nx, nz, 760 + s ), fx, cy, fz, ( ( s + 2 ) % 4 ) * 90.0f );
+				if ( ddFar.size() ) tilestitch_addpiece ( out, tilestitch_pick ( ddFar, nx, nz, 760 + s ), fx, cy, fz, ( ( s + 2 ) % 4 ) * 90.0f );
 			}
 			const std::vector<int>& ins = g_TileStitch.innerinserts[2].size() ? g_TileStitch.innerinserts[2] : g_TileStitch.doubledoorinserts;
 			tilestitch_addpiece ( out, tilestitch_pick ( ins, x, z, 770 + s ), mx, cy, mz, s * 90.0f );
@@ -1352,10 +1362,13 @@ static void tilestitch_buildcell ( int x, int z )
 		}
 		if ( iEdge != 1 && iEdge != 2 ) iEdge = 0;
 		const std::vector<int>* pList = &tilestitch_talllist ( 0, iPos, 0, g_TileStitch.wallsinner );
+		const std::vector<int>* pListFar = &tilestitch_talllist ( 0, iPosFar, 0, g_TileStitch.wallsinner );
 		if ( iEdge )
 		{
 			const std::vector<int>& op = tilestitch_talllist ( iEdge == 1 ? 3 : 4, iPos, 0, iEdge == 1 ? g_TileStitch.doorsinner : g_TileStitch.windowsinner );
 			if ( op.size() ) pList = &op;
+			const std::vector<int>& opf = tilestitch_talllist ( iEdge == 1 ? 3 : 4, iPosFar, 0, iEdge == 1 ? g_TileStitch.doorsinner : g_TileStitch.windowsinner );
+			if ( opf.size() ) pListFar = &opf;
 		}
 		// either face may be beside stairs (stair wall piece) when it is a plain wall
 		const std::vector<int>* pSW = NULL;
@@ -1364,7 +1377,7 @@ static void tilestitch_buildcell ( int x, int z )
 		else if ( iSW == 0 ) tilestitch_addpiece ( out, tilestitch_pick ( *pList, x, z, 700 + s ), cx, cy, cz, s * 90.0f );
 		iSW = iEdge ? 0 : tilestitch_stairwall ( nx, nz, ( s + 2 ) % 4, &pSW );
 		if ( iSW == 1 ) tilestitch_addpiece ( out, tilestitch_pick ( *pSW, nx, nz, 795 + s ), ncx, cy, ncz, ( ( s + 2 ) % 4 ) * 90.0f );
-		else if ( iSW == 0 ) tilestitch_addpiece ( out, tilestitch_pick ( *pList, nx, nz, 710 + s ), ncx, cy, ncz, ( ( s + 2 ) % 4 ) * 90.0f );
+		else if ( iSW == 0 ) tilestitch_addpiece ( out, tilestitch_pick ( *pListFar, nx, nz, 710 + s ), ncx, cy, ncz, ( ( s + 2 ) % 4 ) * 90.0f );
 		if ( iEdge )
 		{
 			const std::vector<int>& ins = g_TileStitch.innerinserts[iEdge - 1].size() ? g_TileStitch.innerinserts[iEdge - 1] : ( iEdge == 1 ? g_TileStitch.doorinserts : g_TileStitch.windowinserts );
@@ -1383,7 +1396,7 @@ static void tilestitch_buildcell ( int x, int z )
 		if ( bA || bB )
 		{
 			// stacked like the wall it wraps
-			int iPos = bA ? tilestitch_inwallpos ( ax, az, s1, &bH ) : tilestitch_inwallpos ( bx, bz, v, &bH );
+			int iPos = bA ? tilestitch_inwallpos ( ax, az, s1, &bH, ax, az ) : tilestitch_inwallpos ( bx, bz, v, &bH, bx, bz );
 			tilestitch_addpiece ( out, tilestitch_pick ( tilestitch_talllist ( 2, iPos, 0, g_TileStitch.bendsinner ), x, z, 740 + v ), cx, cy, cz, v * 90.0f );
 		}
 	}
