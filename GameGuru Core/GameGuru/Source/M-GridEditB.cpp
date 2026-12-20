@@ -50851,6 +50851,14 @@ void early_access_strandalone_welcome( void )
 
 void HandleObjectDeletion()
 {
+	// TILE STITCHER: no deleting while a building is being painted (it would drop the tool and end the layout)
+	extern bool tilestitch_isdrawing ( void );
+	if ( tilestitch_isdrawing ( ) )
+	{
+		t.widget.deletebuttonselected = 0;
+		return;
+	}
+
 	//  delete selected entity via delete key
 	bool bNoDelete = false;
 	static bool bWaitOnDelRelease = false;
