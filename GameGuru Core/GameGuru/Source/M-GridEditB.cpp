@@ -30349,6 +30349,10 @@ void DragDrop_DeleteEntityCursor(void)
 
 void DragDrop_CheckTrashcanDrop(ImRect bb)
 {
+	// TILE STITCHER: a drag that drifts over the asset list is not a drop in the trashcan (it would end the building)
+	extern bool tilestitch_isdrawing ( void );
+	if ( tilestitch_isdrawing ( ) ) return;
+
 	if (pref.iEnableDragDropEntityMode && !bDraggingActive)
 	{
 		//Allow Trash drag drop, even when not dragging.

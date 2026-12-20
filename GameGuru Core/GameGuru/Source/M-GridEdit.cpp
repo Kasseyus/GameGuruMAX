@@ -471,7 +471,7 @@ struct tilestitchtype
 	// doors and windows made of several pieces (two door leaves, a window base and what opens in it) go down together:
 	// the piece in the slot -> the others, all with the same pivot
 	std::map<int, std::vector<int>> parts;
-	std::set<int> opendoors; // door leaves with no behaviour of their own: they get the kit's door script
+	std::map<int, const char*> openers; // door leaves and window parts with no behaviour of their own -> the script they get
 	int iEdgeChoice = 1; // doors & windows mode: 1 = door, 2 = window, 3 = double door
 	int iLastPaintMode = 1; // brush or rectangle, used again when Wall is picked
 	float fDoubleOffset = 0.0f; // kit 'tiledoubledooroffset': double door pieces moved along the wall
@@ -1126,23 +1126,31 @@ static bool tilestitch_noscript ( int iEntID )
 	return pScript == NULL || strlen ( pScript ) == 0 || pestrcasestr ( pScript, "no_behavior_selected" );
 }
 
-// the other pieces of a door or window made of parts, and whether a door leaf should get the door script
+// a piece that opens gets our script for it, unless it has a behaviour of its own or the script is not installed
+static const char* g_pTileDoorScript = "KasScript\\tile_door.lua";
+static const char* g_pTileWindowScript = "KasScript\\tile_window.lua";
+static void tilestitch_addopener ( int iEntID, const char* pScript )
+{
+	if ( tilestitch_noscript ( iEntID ) == false ) return;
+	if ( FileExist ( (char*)( std::string("scriptbank\\") + pScript ).c_str() ) == 1 ) g_TileStitch.openers[iEntID] = pScript;
+}
+
+// the other pieces of a door or window made of parts, and the script for those that open
 static void tilestitch_loadparts ( const std::string& sFile, int iEntID )
 {
 	g_TileStitch.parts.erase ( iEntID );
-	g_TileStitch.opendoors.erase ( iEntID );
+	g_TileStitch.openers.erase ( iEntID );
 	size_t slash = sFile.find_last_of ( "\\/" );
 	std::string sPath = slash != std::string::npos ? sFile.substr ( 0, slash + 1 ) : "";
 	std::string sName = slash != std::string::npos ? sFile.substr ( slash + 1 ) : sFile;
 	if ( sName.size() > 4 ) sName = sName.substr ( 0, sName.size() - 4 );
 	std::string sSide, sMat, sStyle, sPiece, sVar;
 	if ( tilestitch_splitname ( sName, sSide, sMat, sStyle, sPiece, sVar ) == false ) return;
-	bool bScript = tilestitch_noscript ( iEntID ) && FileExist ( "scriptbank\\KasScript\\tile_door.lua" ) == 1;
-	if ( sPiece == "Door" && bScript ) g_TileStitch.opendoors.insert ( iEntID );
+	if ( sPiece == "Door" ) tilestitch_addopener ( iEntID, g_pTileDoorScript );
 	static const char* pOthers[3] = { "RIGHT", "LEFT", "FLAP" };
 	int iFirst = 0, iLast = -1;
 	std::string sStem;
-	if ( sPiece == "DoubleDoor-LEFT" ) { sStem = "DoubleDoor-"; iLast = 0; if ( bScript ) g_TileStitch.opendoors.insert ( iEntID ); }
+	if ( sPiece == "DoubleDoor-LEFT" ) { sStem = "DoubleDoor-"; iLast = 0; tilestitch_addopener ( iEntID, g_pTileDoorScript ); }
 	if ( sPiece == "Window-BASE" ) { sStem = "Window-"; iLast = 2; }
 	std::string sHead = sSide + "_" + sMat + ( sStyle.empty() ? "" : "-" + sStyle ) + "_" + sStem;
 	for ( int i = iFirst; i <= iLast; i++ )
@@ -1154,7 +1162,7 @@ static void tilestitch_loadparts ( const std::string& sFile, int iEntID )
 		if ( iPart <= 0 || iPart == iEntID ) continue;
 		g_TileStitch.parts[iEntID].push_back ( iPart );
 		g_TileStitch.kitused.insert ( tilestitch_lower ( sSide + "_" + sMat ) + "_" + tilestitch_normpiece ( sStem + pOthers[i] ) );
-		if ( sStem == "DoubleDoor-" && bScript && tilestitch_noscript ( iPart ) ) g_TileStitch.opendoors.insert ( iPart );
+		tilestitch_addopener ( iPart, sStem == "DoubleDoor-" ? g_pTileDoorScript : g_pTileWindowScript );
 	}
 }
 
@@ -1269,15 +1277,16 @@ static void tilestitch_addpiece ( std::vector<tileplacedtype>& out, int iEntID, 
 		t.grideleprof.bUseFPESettings = true;
 		t.grideleprof.isProjectGlobal = false;
 	}
-	bool bOpenDoor = g_TileStitch.opendoors.count ( iEntID ) > 0;
-	if ( bOpenDoor )
+	auto itOpener = g_TileStitch.openers.find ( iEntID );
+	bool bOpener = itOpener != g_TileStitch.openers.end();
+	if ( bOpener )
 	{
-		// the script swings it on its side edge and finds the other leaf of a double door
-		if ( strcmp ( t.grideleprof.aimain_s.Get(), "KasScript\\tile_door.lua" ) != 0 )
+		// the script swings it on its side edge (or tilts it) and finds the other leaf of a pair
+		if ( strcmp ( t.grideleprof.aimain_s.Get(), itOpener->second ) != 0 )
 		{
-			t.grideleprof.aimain_s = "KasScript\\tile_door.lua";
+			t.grideleprof.aimain_s = itOpener->second;
 			extern void ParseLuaScript ( entityeleproftype *tmpeleprof, char * script );
-			ParseLuaScript ( &t.grideleprof, (char*)"scriptbank\\KasScript\\tile_door.lua" ); // its settings, as for a script named in the FPE
+			ParseLuaScript ( &t.grideleprof, (char*)( std::string("scriptbank\\") + itOpener->second ).c_str() ); // its settings, as for a script named in the FPE
 		}
 		if ( Len(t.grideleprof.soundset_s.Get()) == 0 ) t.grideleprof.soundset_s = "audiobank\\misc\\open.wav";
 		if ( Len(t.grideleprof.soundset1_s.Get()) == 0 ) t.grideleprof.soundset1_s = "audiobank\\misc\\close.wav";
@@ -1311,7 +1320,7 @@ static void tilestitch_addpiece ( std::vector<tileplacedtype>& out, int iEntID, 
 	bNextObjectMustBeClone = false;
 	// a kit piece set to 'defaultstatic = 0' (a door with a behaviour) goes in as a dynamic object, the rest as the cursor is
 	int iStoreStatic = t.gridentitystaticmode;
-	if ( t.entityprofile[iEntID].defaultstatic == 0 || bOpenDoor ) t.gridentitystaticmode = 0;
+	if ( t.entityprofile[iEntID].defaultstatic == 0 || bOpener ) t.gridentitystaticmode = 0;
 	entity_addentitytomap ( );
 	t.gridentitystaticmode = iStoreStatic;
 	if ( t.e > 0 )
@@ -3509,6 +3518,9 @@ void tilestitch_drawpanel ( void )
 		if ( tilestitch_iconbutton ( "Finish", "Finish", w, false, true, "Keep the building and go back to normal editing.\nA finished building can't be opened in this tool again yet." ) ) bFinish = true;
 		ImGui::SameLine ( );
 		if ( tilestitch_iconbutton ( "Cancel", "Cancel", w, false, true, "Throw this building away (asks first)" ) ) bCancel = true;
+		// Re-roll sits at the far end of the row, away from Cancel
+		ImGui::SameLine ( 0.0f, w + ImGui::GetStyle().ItemSpacing.x * 2.0f );
+		if ( tilestitch_iconbutton ( "Re-roll", "Re-roll", w, false, true, "Pick the random pieces again.\nPieces you chose yourself with Swap or Cycle stay as they are." ) ) { g_TileStitch.uSeed = (unsigned int)rand() + 1; bChanged = true; }
 	}
 
 	if ( ImGui::StyleCollapsingHeader ( "Customisation", ImGuiTreeNodeFlags_DefaultOpen ) )
@@ -3530,7 +3542,6 @@ void tilestitch_drawpanel ( void )
 		}
 		ImGui::PopItemWidth ( );
 		if ( bLookChanged ) { tilestitch_loadkitlists ( g_TileStitch.iKitEntID ); bChanged = true; }
-		if ( tilestitch_iconbutton ( "Re-roll", "Re-roll", tilestitch_iconsize ( ), false, true, "Pick the random pieces again" ) ) { g_TileStitch.uSeed = (unsigned int)rand() + 1; bChanged = true; }
 	}
 
 	if ( ImGui::StyleCollapsingHeader ( "Technical Summary", ImGuiTreeNodeFlags_None ) )
